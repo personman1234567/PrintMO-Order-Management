@@ -1269,7 +1269,9 @@ function makeCard(o, style = 'default') {
       const colors = single?.colors || [];
       const colorLabel = colors.length > 1 ? `${colors.length} colors` : colors[0] || '';
       if (single) summary = single.label;
-      appendStagedOrderRow(card, custName || orderNum, custName ? orderNum : '', summary, apparel, styles.length > 1, colorLabel);
+      const returnKey = !o._historyReadOnly && o._capabilities?.productionWrite !== false
+        ? window.OrderBoardModel?.orderKey(o) : null;
+      appendStagedOrderRow(card, custName || orderNum, custName ? orderNum : '', summary, apparel, styles.length > 1, colorLabel, returnKey);
     }
   } else {
     // DEFAULT style (your existing square card)
@@ -1336,7 +1338,7 @@ function makeCard(o, style = 'default') {
   return card;
 }
 
-function appendStagedOrderRow(card, name, orderNumber, summary, count, mixed, color = '') {
+function appendStagedOrderRow(card, name, orderNumber, summary, count, mixed, color = '', returnKey = null) {
   const row = document.createElement('div');
   row.className = 'staged-order-row';
   const garment = mixed
@@ -1369,6 +1371,37 @@ function appendStagedOrderRow(card, name, orderNumber, summary, count, mixed, co
   open.className = 'staged-order-open';
   open.setAttribute('aria-label', `View items for ${[name, orderNumber, description.textContent, `${count} ${unit}`].filter(Boolean).join(', ')}`);
   row.append(open);
+  if (returnKey && window.OrderManagerViews?.returnStagedOrder) {
+    const returnButton = document.createElement('button');
+    returnButton.type = 'button';
+    returnButton.className = 'staged-order-return';
+    returnButton.title = 'Return to Order Pipeline';
+    returnButton.setAttribute('aria-label', `Return ${[name, orderNumber].filter(Boolean).join(' ')} to Order Pipeline`);
+    returnButton.innerHTML = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 6 3 10l4 4M3 10h10a4 4 0 0 1 4 4v1"/></svg><span>Return</span>';
+    returnButton.addEventListener('dragstart', event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    returnButton.addEventListener('click', async event => {
+      event.stopPropagation();
+      if (returnButton.disabled) return;
+      const keyboard = event.detail === 0;
+      returnButton.disabled = true;
+      try {
+        await window.OrderManagerViews.returnStagedOrder(returnKey);
+      } catch (error) {
+        window.OrderActions?.announce(error.message || 'Could not return this order. Try again.', true);
+      } finally {
+        returnButton.disabled = false;
+        if (keyboard && document.activeElement === document.body) {
+          const tab = document.getElementById('supplies-view-build');
+          const restore = returnButton.isConnected ? returnButton : tab;
+          if (restore?.getClientRects().length) restore.focus({ preventScroll: true });
+        }
+      }
+    });
+    row.append(returnButton);
+  }
   card.append(row);
 }
 

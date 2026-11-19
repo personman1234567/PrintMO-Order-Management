@@ -502,6 +502,25 @@
         return { value, label, hidden: Boolean(same), ...workflows.eligibility(action, keys, destination) };
       });
     },
+    async returnStagedOrder(key) {
+      if (!isCandidate() || busy || !workflows || elements.dialog.open) {
+        throw new Error('Wait for the current order action to finish.');
+      }
+      const order = cachedOrders().find(value => model.orderKey(value) === key);
+      if (!order || model.stageForOrder(order) !== 'to_order') {
+        throw new Error('This order has moved. Review its current stage before trying again.');
+      }
+      const reviewed = workflows.review('move', [key], { destination: 'received' });
+      const result = await workflows.execute(reviewed);
+      if (result.cancelled) return;
+      const [outcome] = result.results;
+      if (outcome?.outcome === 'saved') {
+        window.OrderActions?.announce('Returned to Order Pipeline.');
+      } else {
+        showResults(result);
+        throw new Error(outcome?.message || 'Could not return this order. Try again.');
+      }
+    },
     async reviewOrders(keys, value, returnControl) {
       if (!isCandidate() || busy || !workflows || elements.dialog.open) return;
       if (!actionChoices.some(([action]) => action === value)) throw new Error('Choose an available action.');
