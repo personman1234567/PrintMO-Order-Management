@@ -48,5 +48,13 @@ body[data-order-source="shopify"] #blanks-section .cart-order-group h3 { display
 :is(.cart-view-toolbar, .cart-garment-content) :is(button, select, summary):focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; }
 .cart-garment-content:focus-visible { outline: 2px solid #1a73e8; outline-offset: -2px; }
 .cart-garment-content ::selection { background: #dbeafe; color: #0f172a; }
+.cart-garment-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; }
+.cart-garment-heading > :is(h3, p) { grid-column: 1; }
+.cart-garment-heading > .cart-group-label { grid-column: 2; grid-row: 1 / span 2; }
+@media (min-width: 901px) {
+  .supplies-desktop-active .cart-view-toolbar { gap: 6px 8px; padding-block: 3px; }
+  .supplies-desktop-active .cart-view-switch { padding: 2px; }
+  .supplies-desktop-active .cart-view-switch button { min-width: 0; padding-inline: 8px; font-size: 13px; }
+}
 @media (max-width: 900px) { .cart-garment-content { flex-basis: auto; max-height: none; } }
 @media (prefers-reduced-motion: reduce) { .cart-contributions > summary::before { transition: none; } }

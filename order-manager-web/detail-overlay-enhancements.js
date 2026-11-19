@@ -651,6 +651,7 @@
         return {
           ...existing,
           id: item.id || existing.id,
+          productId: item.productId || existing.productId || '',
           title: item.title || existing.title || '',
           variantTitle: item.variantTitle || existing.variantTitle || '',
           sku: item.sku || existing.sku || '',
@@ -1201,6 +1202,7 @@
     syncDetailHeader(order);
     syncCommerceDetail(order);
     renderCanonicalItems(order, result);
+    if (activeStagedBreakdown === order) renderStagedGarmentBreakdown(order);
     renderProductionContext(result);
     applyCanonicalDesignMetadata(result);
     renderFulfillmentDetail(order, result);
@@ -3005,6 +3007,52 @@
     }
   }
 
+  let activeStagedBreakdown = null;
+
+  function renderStagedGarmentBreakdown(order) {
+    const section = document.getElementById('staged-garment-breakdown');
+    const host = document.getElementById('staged-garment-groups');
+    const ledger = document.getElementById('staged-order-ledger');
+    const header = document.querySelector('#detail-items-section .detail-items-header-row');
+    const table = document.getElementById('detail-items-wrapper');
+    if (!section || !host || !ledger || !header || !table) return;
+    const styles = order && window.OrderGarmentSummary
+      ? window.OrderGarmentSummary.catalogStyles(order.items, isGarmentItem).styles : [];
+    section.hidden = ledger.hidden = !styles.length;
+    if (styles.length && table.parentElement !== ledger) ledger.append(header, table);
+    else if (!styles.length && table.parentElement === ledger) {
+      ledger.after(header, table);
+      ledger.open = false;
+    }
+    const open = new Set([...host.querySelectorAll('details[open]')].map(group => group.dataset.style));
+    const focused = document.activeElement?.closest('details')?.dataset.style;
+    const groups = styles.map(style => {
+      const group = document.createElement('details');
+      group.dataset.style = style.key;
+      group.open = open.has(style.key);
+      const summary = document.createElement('summary');
+      const title = document.createElement('strong');
+      const count = document.createElement('span');
+      title.textContent = style.label;
+      count.textContent = `${style.quantity} ${style.quantity === 1 ? 'garment' : 'garments'}`;
+      summary.append(title, count);
+      const lines = document.createElement('ul');
+      for (const line of style.lines) {
+        const row = document.createElement('li');
+        const variant = document.createElement('span');
+        variant.textContent = line.sku ? `${line.label} · ${line.sku}` : line.label;
+        const quantity = document.createElement('strong');
+        quantity.textContent = String(line.quantity);
+        row.append(variant, quantity);
+        lines.append(row);
+      }
+      group.append(summary, lines);
+      return group;
+    });
+    host.replaceChildren(...groups);
+    if (focused) groups.find(group => group.dataset.style === focused)?.firstElementChild.focus({ preventScroll: true });
+  }
+
   function patchDetailOpen() {
     const currentOpenDetail = typeof openDetail === 'function' ? openDetail : window.openDetail;
     if (typeof currentOpenDetail !== 'function' || currentOpenDetail.__detailSummaryPatched) return;
@@ -3015,7 +3063,11 @@
       if (result === false) return false;
       const overlay = document.getElementById('detail-overlay');
       overlay?.setAttribute('aria-hidden', 'false');
-      activateDetailTab('tab-overview');
+      if (activeStagedBreakdown) renderStagedGarmentBreakdown(null);
+      activeStagedBreakdown = order?._candidate && args[0]?.fromBuildOrder ? order : null;
+      renderStagedGarmentBreakdown(activeStagedBreakdown);
+      if (activeStagedBreakdown) activateDetailTab('tab-items');
+      else activateDetailTab('tab-overview');
       syncDetailHeader(order);
       window.MobileOrderDetail?.sync(order);
       wireCustomerNotesControls();

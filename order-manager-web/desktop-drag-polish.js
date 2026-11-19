@@ -250,7 +250,7 @@
   function placeholderKindForZone(zone) {
     if (!zone) return '';
     if (zone.id === 'col-received') return 'pipeline';
-    if (zone.id === 'col-toOrder') return 'picked';
+    if (zone.id === 'col-toOrder') return zone.closest('.supplies-desktop-active') ? '' : 'picked';
     if (zone.id === 'col-blanks' || zone.id === 'col-print') return 'production';
     return '';
   }

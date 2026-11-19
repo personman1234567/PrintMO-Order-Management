@@ -93,7 +93,7 @@ assignment is inferred across mixed products. Garment, print and other counts
 remain labeled below the frame. This presentation does
 not infer artwork approval or production readiness. Known additional mockup
 manifests expose a preview-count label; opening the card retains the existing
-detail gallery. Bundles, Build Order tiles and Legacy Redis retain their layouts.
+detail gallery. Shopify desktop Build Order uses compact rows with stable garment counts and a style summary. A single style may show its color count; mixed orders show the number of styles. Selecting a staged order opens Items & financials with expandable product groups, recorded variant quantities, and the full order ledger. Shopify product IDs distinguish styles when available. Older items without IDs can use their recorded product titles. In S&S Cart shares a toolbar between its Cards/Garments controls and garment estimate.
 
 The supplied icon set covers T-shirts, pocket T-shirts, long sleeves, crewneck
 sweatshirts, hoodies, polos and hats. Hats use the supplied Front/Side pair;

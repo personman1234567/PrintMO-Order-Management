@@ -381,7 +381,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
         </div>
       </div>
       <div class="panel-body create-body">
-        <div class="drag-area" id="col-toOrder">Drag cards here</div>
+        <div class="drag-area" id="col-toOrder"><span class="stage-drop-label">Drag cards here</span></div>
         <div class="picked-cards" id="picked-cards"></div>
         <div class="summary">
           <h3>Summary</h3>
@@ -870,6 +870,11 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 
                 <section id="tab-items" class="detail-tab-panel" role="tabpanel" aria-labelledby="detail-tab-items" aria-hidden="true" hidden>
                   <section id="detail-items-section" class="detail-section">
+                    <section id="staged-garment-breakdown" aria-label="Garments by style" hidden>
+                      <h3>Garments by style</h3>
+                      <div id="staged-garment-groups"></div>
+                    </section>
+                    <details id="staged-order-ledger" hidden><summary>All order lines</summary></details>
                     <div class="detail-items-header-row">
                       <h3>Items in order</h3>
                       <span id="detail-items-count" class="detail-items-count">0 lines</span>

@@ -369,6 +369,7 @@ function candidateLineItem(item = {}, assets = []) {
   return {
     id: item.id,
     title: item.title || "",
+    productId: item.productId || "",
     variantTitle,
     sku: item.supplierSku || item.sku || "",
     sourceSku: item.sourceSku || item.sku || "",

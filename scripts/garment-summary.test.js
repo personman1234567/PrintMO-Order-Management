@@ -128,3 +128,33 @@ test('dark families have deliberately paired darker seams instead of white inver
     assert(brightness(colorPairs[family][1]) < brightness(colorPairs[family][0]));
   }
 });
+
+test('staging styles count products across sizes, colors, and large mixed orders', () => {
+  const { catalogStyles } = require('../order-manager-web/order-garment-summary.js');
+  const base = { productId: 'hoodie-a', title: 'Pullover hoodie', sku: 'hoodie', qty: 2 };
+  const isGarmentItem = item => Boolean(item.sku);
+  const result = catalogStyles([
+    { ...base, variantTitle: 'Orange / M' },
+    { ...base, sku: 'hoodie-blue', variantTitle: 'Blue / L' },
+    { ...base, sku: 'hoodie-purple', productId: '', variantTitle: 'Purple / M' },
+    { ...base, qty: 9, currentQuantity: 0 },
+    { title: 'Art service', qty: 1 },
+  ], isGarmentItem);
+  assert.equal(result.styles.length, 1);
+  assert.equal(result.styles[0].quantity, 6);
+  assert.deepEqual(result.styles[0].colors, ['Orange', 'Blue', 'Purple']);
+  assert.deepEqual(result.styles[0].lines.map(line => line.quantity), [2, 2, 2]);
+
+  const mixed = Array.from({ length: 20 }, (_, index) =>
+    ({ ...base, productId: `product-${index}`, sku: `variant-${index}`, qty: 1 }));
+  const groups = catalogStyles(mixed, isGarmentItem);
+  assert.equal(groups.styles.length, 20);
+  assert.equal(groups.styles.reduce((total, style) => total + style.quantity, 0), 20);
+  const unresolved = catalogStyles([...mixed, { ...base, productId: '' }], isGarmentItem);
+  assert.equal(unresolved.unresolved, true);
+  assert.equal(unresolved.styles.at(-1).quantity, 2);
+
+  const legacy = catalogStyles([{ ...base, productId: '' }, { ...base, productId: '', variantTitle: 'Blue / S' }], isGarmentItem);
+  assert.equal(legacy.styles.length, 1);
+  assert.equal(legacy.styles[0].quantity, 4);
+});

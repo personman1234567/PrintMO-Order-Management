@@ -124,13 +124,13 @@ body[data-order-source="shopify"] .panel.create.supplies-desktop-active #supplie
 body[data-order-source="shopify"] .panel.create.supplies-desktop-active .supplies-tab { min-width: 0; white-space: normal; }
 
 body[data-order-source="shopify"] .garment-cart-cost { margin: 0; padding: 0 12px; border: 0; border-bottom: 1px solid #E2E8F0; border-radius: 0; background: #FFF; }
-.garment-cart-explanation > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; cursor: pointer; list-style: none; font: 500 13px/1.4 system-ui, sans-serif; }
-.garment-cart-explanation > summary::-webkit-details-marker { display: none; }
-.garment-cart-explanation > summary::after { content: '⌄'; flex: 0 0 auto; color: #64748B; }
-.garment-cart-explanation > summary strong { margin-left: auto; font-variant-numeric: tabular-nums; text-align: right; }
-.garment-cart-explanation[open] > summary::after { content: '⌃'; }
-.garment-cart-explanation > p { padding-bottom: 12px; margin-top: 0; }
-.garment-cart-explanation > summary:focus-visible { outline: 2px solid #1765C1; outline-offset: -2px; }
+body[data-order-source="shopify"] .garment-cart-cost:empty { display: none; }
+.garment-cart-metric { display: grid; gap: 1px; justify-items: end; margin-inline-start: auto; color: #475569; text-align: end; font: 500 12px/15px system-ui, sans-serif; }
+.garment-cart-metric[hidden] { display: none; }
+.garment-cart-metric strong { color: #0F172A; font-size: 22px; line-height: 24px; font-weight: 680; font-variant-numeric: tabular-nums; }
+.garment-cart-metric .garment-cart-status { font-size: 13px; line-height: 18px; }
+.garment-cart-cost > .garment-cart-metric { padding-block: 6px; }
+.staged-order-row, .staged-order-total { display: none; }
 body[data-order-source="shopify"] .garment-cart-cost .garment-cost-exclusions > summary { font-size: 13px; padding: 8px 0; }
 body[data-order-source="shopify"] .garment-cart-cost > :is(.garment-cost-exclusions, .garment-cost-retry) { margin-bottom: 8px; }
 

@@ -668,6 +668,7 @@ function candidateOrderRenderFingerprint(order) {
     items: (order.items || []).map(item => ({
       id: item.id || '',
       title: item.title || '',
+      productId: item.productId || '',
       variantTitle: item.variantTitle || '',
       sku: item.sku || '',
       qty: Number(item.qty || 0),
@@ -1260,6 +1261,16 @@ function makeCard(o, style = 'default') {
     if (o.blanksStatus && o.printsStatus) cls = 'status-green';
     else if (o.blanksStatus || o.printsStatus) cls = 'status-yellow';
     if (cls) hdr.classList.add(cls);
+    if (o._candidate && window.OrderGarmentSummary) {
+      const { styles, unresolved } = window.OrderGarmentSummary.catalogStyles(o.items, isGarmentItem);
+      const single = styles.length === 1 && !unresolved ? styles[0] : null;
+      let summary = apparel ? 'View garments' : 'No garments recorded';
+      if (!unresolved && styles.length > 1) summary = `${styles.length} styles`;
+      const colors = single?.colors || [];
+      const colorLabel = colors.length > 1 ? `${colors.length} colors` : colors[0] || '';
+      if (single) summary = single.label;
+      appendStagedOrderRow(card, custName || orderNum, custName ? orderNum : '', summary, apparel, styles.length > 1, colorLabel);
+    }
   } else {
     // DEFAULT style (your existing square card)
     card.innerHTML = `
@@ -1315,12 +1326,50 @@ function makeCard(o, style = 'default') {
 
   card.addEventListener('click', () => {
     const current = o._candidate ? allOrders.find(order => boardOrderIdentity(order) === boardOrderIdentity(o)) : o;
-    if (current) openDetail(current);
+    if (current) openDetail(current, {
+      fromBuildOrder: style === 'picked' && Boolean(card.closest('.supplies-desktop-active'))
+    });
   });
 
   window.OrderCardPresentation?.decorate(card, o, { apparel, prints, other, style });
   if (o._candidate) window.OrderActions?.attach(card, window.OrderBoardModel?.orderKey(o));
   return card;
+}
+
+function appendStagedOrderRow(card, name, orderNumber, summary, count, mixed, color = '') {
+  const row = document.createElement('div');
+  row.className = 'staged-order-row';
+  const garment = mixed
+    ? '<path d="M2 7.5 10 3l8 4.5-8 4.5-8-4.5Zm0 3.5 8 4.5 8-4.5M2 14.5l8 4.5 8-4.5"/>'
+    : '<path d="M7 3.5 2 6l2 4 2-1v8h8V9l2 1 2-4-5-2.5a3 3 0 0 1-6 0Z"/>';
+  const unit = count === 1 ? 'garment' : 'garments';
+  row.innerHTML = `
+    <span class="staged-order-icon" aria-hidden="true">
+      <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">${garment}</svg>
+    </span>
+    <span class="staged-order-copy">
+      <span class="staged-order-identity"><strong></strong><span></span></span>
+      <span class="staged-order-summary"><span></span></span>
+    </span>
+    <span class="staged-order-quantity"><strong>${count}</strong> ${unit}</span>
+    <svg class="staged-order-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>`;
+  const identity = row.querySelector('.staged-order-identity');
+  identity.firstElementChild.textContent = name;
+  identity.lastElementChild.textContent = orderNumber;
+  const description = row.querySelector('.staged-order-summary');
+  description.firstElementChild.textContent = summary;
+  if (color) {
+    const colorText = document.createElement('span');
+    colorText.textContent = ` · ${color}`;
+    description.append(colorText);
+  }
+  description.title = description.textContent;
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'staged-order-open';
+  open.setAttribute('aria-label', `View items for ${[name, orderNumber, description.textContent, `${count} ${unit}`].filter(Boolean).join(', ')}`);
+  row.append(open);
+  card.append(row);
 }
 
 async function removeOrderFromBoard(order) {
@@ -1362,6 +1411,11 @@ function makeBundleCard(name, orders, style = 'pipeline') {
     <div class="card-body">${bodyHtml}</div>
   `;
   renderCardTargetDate(card, orders);
+  if (style === 'picked' && orders.every(order => order._candidate)) {
+    const garmentCount = orders.reduce((total, order) =>
+      total + window.OrderBoardModel.quantities(order, { isPrintItem, isGarmentItem }).garments, 0);
+    appendStagedOrderRow(card, name, '', `${orders.length} orders`, garmentCount, true);
+  }
 
   if (allReady) card.classList.add('status-green');
   else if (anyReady) card.classList.add('status-yellow');
@@ -3595,8 +3649,19 @@ function updateSummary() {
   ul.innerHTML = Object.entries(summary)
     .map(([k, v]) => `<li>${k}: ${v}</li>`)
     .join('');
-  document.getElementById('cart-total').textContent =
-    `Total garments: ${summary.Garments}`;
+  const cartTotal = document.getElementById('cart-total');
+  cartTotal.textContent = `Total garments: ${summary.Garments}`;
+  if (isShopifyBoardView()) {
+    const compactTotal = document.createElement('span');
+    const orderLabel = picks.length === 1 ? 'order' : 'orders';
+    const garmentLabel = summary.Garments === 1 ? 'garment' : 'garments';
+    compactTotal.className = 'staged-order-total';
+    compactTotal.textContent = `${picks.length} ${orderLabel} · ${summary.Garments} ${garmentLabel} staged`;
+    const originalTotal = document.createElement('span');
+    originalTotal.className = 'staged-order-original-total';
+    originalTotal.textContent = cartTotal.textContent;
+    cartTotal.replaceChildren(compactTotal, originalTotal);
+  }
 }
 
 function startBundle(status) {

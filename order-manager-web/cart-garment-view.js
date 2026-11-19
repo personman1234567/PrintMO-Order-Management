@@ -74,11 +74,12 @@
   function render() {
     if (!toolbar) return;
     const visible = active(); toolbar.hidden = !visible;
+    window.garmentCosts?.placeBoardMetric();
     const garments = mobileDialog?.open || (visible && layout === 'garments');
     if (!mobileDialog?.open) section.dataset.cartLayout = garments ? 'garments' : 'cards';
     content.hidden = !garments;
     toolbar.querySelectorAll('[data-cart-layout]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.cartLayout === layout)));
-    groupSelect.parentElement.hidden = !garments;
+    groupSelect.parentElement.hidden = !garments || Boolean(mobileDialog?.open);
     if (!garments) return;
     const current = model.build(selected(), { isPrint: item => typeof isPrintItem === 'function' && isPrintItem(item), shelfFor: cached });
     const loading = selected().some(order => (order._provider || 'shopify') === 'shopify' && !cached(order));
@@ -116,11 +117,11 @@
     const label = el('label', 'Group by', 'cart-group-label'); groupSelect = el('select'); groupSelect.setAttribute('aria-label', 'Group cart garments by');
     [['garment', 'Garment'], ['order', 'Order']].forEach(([value, copy]) => { const option = el('option', copy); option.value = value; groupSelect.append(option); });
     groupSelect.value = grouping; groupSelect.onchange = () => { grouping = groupSelect.value; content.scrollTop = 0; save(); render(); };
-    label.append(groupSelect); toolbar.append(toggle, label);
+    label.append(groupSelect); toolbar.append(toggle);
     content = el('div', null, 'cart-garment-content'); content.id = 'cart-garment-content'; content.hidden = true;
     content.tabIndex = 0; content.setAttribute('role', 'region'); content.setAttribute('aria-label', 'Expected cart contents');
     const heading = el('div', null, 'cart-garment-heading');
-    heading.append(el('h3', 'Expected cart contents'), el('p', 'Order requirements · compare with S&S', 'cart-garment-caption'));
+    heading.append(el('h3', 'Expected cart contents'), el('p', 'Order requirements · compare with S&S', 'cart-garment-caption'), label);
     status = el('p', '', 'cart-garment-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     retry = el('button', 'Retry shelf allocations', 'cart-garment-retry'); retry.type = 'button'; retry.hidden = true;
     retry.onclick = async () => { retry.disabled = true; await hydrate(true); retry.disabled = false; };
@@ -152,7 +153,10 @@
         mobileDialog.showModal(); render();
       }
     };
-    matchMedia('(max-width: 900px)').addEventListener('change', event => { if (!event.matches) mobileDialog?.close(); });
+    matchMedia('(max-width: 900px)').addEventListener('change', event => {
+      if (!event.matches) mobileDialog?.close();
+      schedule();
+    });
     render();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();

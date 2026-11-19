@@ -142,6 +142,15 @@
       fulfillmentBody.insertBefore(blanksSection, printSection);
     }
 
+    const dropArea = document.getElementById('col-toOrder');
+    const stagedList = document.getElementById('picked-cards');
+    if (dropArea && stagedList) {
+      if (desktopSupplies && stagedList.parentElement !== dropArea) dropArea.append(stagedList);
+      if (!desktopSupplies && stagedList.parentElement === dropArea) dropArea.after(stagedList);
+      const label = dropArea.querySelector('.stage-drop-label');
+      const message = desktopSupplies ? 'Drag orders here to stage garments' : 'Drag cards here';
+      if (label && label.textContent !== message) label.textContent = message;
+    }
     panel.classList.toggle('supplies-desktop-active', desktopSupplies);
     panel.dataset.suppliesView = desktopSupplies ? activeSuppliesView : '';
     createBody.hidden = desktopSupplies && activeSuppliesView !== 'build';

@@ -74,6 +74,59 @@
     const known = options.find(option => colorFamily(option) !== 'unknown');
     return { name: known || '', family: colorFamily(known) };
   }
+  // Group current garments by product, preserving the recorded order variants.
+  function catalogStyles(items, isGarmentItem) {
+    const garments = (items || []).filter(item => Number(item.currentQuantity ?? item.qty ?? item.quantity) > 0 && isGarmentItem(item));
+    const titleOf = item => String(item.title || '').trim();
+    const titleKey = item => titleOf(item).toLowerCase().replace(/\s+/g, ' ');
+    const productsByTitle = new Map();
+    for (const item of garments) {
+      if (!item.productId || !titleKey(item)) continue;
+      const key = titleKey(item);
+      if (!productsByTitle.has(key)) productsByTitle.set(key, new Set());
+      productsByTitle.get(key).add(item.productId);
+    }
+
+    const styles = new Map();
+    let unresolved = false;
+    for (const item of garments) {
+      const title = titleOf(item);
+      const fallbackKey = titleKey(item);
+      const matches = productsByTitle.get(fallbackKey);
+      const productId = item.productId || (matches?.size === 1 ? [...matches][0] : '');
+      let key;
+      if (productId) key = `product:${productId}`;
+      else if (title && !matches) key = `title:${fallbackKey}`;
+      else {
+        unresolved = true;
+        key = 'unresolved';
+      }
+
+      const label = key === 'unresolved' ? 'Garments with unresolved styles' : title || 'Catalog garment';
+      if (!styles.has(key)) styles.set(key, { key, label, quantity: 0, colors: new Map(), colorsComplete: true, lines: new Map() });
+      const style = styles.get(key);
+      const quantity = Number(item.currentQuantity ?? item.qty ?? item.quantity);
+      const color = colorOf(item).name.trim();
+      const variant = String(item.variantTitle || '').trim();
+      const sku = String(item.sku || '').trim();
+      const vkey = JSON.stringify([key === 'unresolved' ? title : '', variant, sku]);
+      if (!style.lines.has(vkey)) style.lines.set(vkey, {
+        label: [key === 'unresolved' ? title : '', variant].filter(Boolean).join(' · ') || 'Variant not recorded',
+        sku, quantity: 0
+      });
+      style.lines.get(vkey).quantity += quantity;
+      style.quantity += quantity;
+      style.colorsComplete &&= Boolean(color);
+      if (color) style.colors.set(color.toLowerCase(), color);
+    }
+    return {
+      unresolved,
+      styles: [...styles.values()].map(({ colors, colorsComplete, lines, ...style }) => ({
+        ...style, colors: colorsComplete ? [...colors.values()] : [], lines: [...lines.values()]
+      }))
+    };
+  }
+
   function locationOf(value) {
     const text = normalize(value);
     if (/\bleft sleeve\b/.test(text)) return 'left-sleeve';
@@ -233,6 +286,6 @@
     }).join('');
     return `<svg viewBox="0 0 100 125" data-garment-view="${view}" aria-hidden="true" focusable="false" style="--garment-fill:${fill};--garment-ink:${ink};--garment-shadow:${shadow}">${body}<g transform="${geometry}">${markers}</g><text x="50" y="122" text-anchor="middle" fill="#475569" font-family="system-ui,sans-serif" font-size="14">${view === 'side' ? 'Side' : back ? 'Back' : 'Front'}</text></svg>`;
   }
-  return { model, models, garmentType, colorFamily, diagram, palette, colorPairs, locationOf, placementLabels, markersFor,
+  return { model, models, catalogStyles, garmentType, colorFamily, diagram, palette, colorPairs, locationOf, placementLabels, markersFor,
     isPrint: item => printNames.test(String(item.title || '').trim()) };
 });

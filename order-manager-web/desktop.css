@@ -6232,10 +6232,161 @@ body[data-order-source="shopify"] .panel.create.supplies-desktop-active[data-sup
   display: none !important;
 }
 
-/* Keep every desktop Shopify work queue in a stable two-card grid. A sparse
-   queue must not stretch its only card across the whole column. */
+/* Shopify desktop Build Order uses a single, scrollable drop list. */
+body[data-order-source="shopify"] .supplies-desktop-active .create-body {
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 0;
+  padding: 0;
+  background: #fff;
+}
+body[data-order-source="shopify"] .supplies-desktop-active #col-toOrder {
+  position: relative;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  align-items: stretch;
+  justify-content: stretch;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: #fff;
+  color: #334155;
+  text-align: start;
+  transform: none;
+}
+body[data-order-source="shopify"] .supplies-desktop-active #col-toOrder:is(.over, .desktop-drop-over) {
+  background: #f1f7ff;
+  box-shadow: inset 0 0 0 2px #85b7f4;
+}
+.supplies-desktop-active .stage-drop-label {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  font-size: 14px;
+  font-weight: 500;
+  text-align: center;
+  pointer-events: none;
+}
+.supplies-desktop-active #col-toOrder:has(#picked-cards > .card) .stage-drop-label { display: none; }
+body[data-order-source="shopify"] .supplies-desktop-active #picked-cards {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  scrollbar-gutter: auto;
+}
+.supplies-desktop-active #picked-cards:empty::before { content: none; }
+body[data-order-source="shopify"] .supplies-desktop-active #picked-cards > .card:has(.staged-order-row) {
+  display: block;
+  min-height: 0;
+  max-width: none;
+  aspect-ratio: auto;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid #e2e8f0;
+  border-radius: 0;
+  box-shadow: none;
+  transform: none;
+}
+.supplies-desktop-active #picked-cards > .card:has(.staged-order-row) > :is(.card-header, .card-body, .order-schedule, .dashboard-card-signals) {
+  display: none;
+}
+.supplies-desktop-active .staged-order-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto 14px;
+  min-height: 58px;
+  padding: 6px 12px;
+  align-items: center;
+  gap: 8px;
+  color: #0f172a;
+}
+.supplies-desktop-active .staged-order-row:hover { background: #f8fafc; }
+.staged-order-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  color: #475569;
+  background: #f1f5f9;
+}
+.staged-order-copy { display: grid; min-width: 0; gap: 2px; text-align: start; }
+.staged-order-identity { display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; }
+.staged-order-identity strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 14px; line-height: 18px; }
+.staged-order-identity > span, .staged-order-summary { color: #475569; font-size: 12px; line-height: 15px; }
+.staged-order-identity > span:empty { display: none; }
+.staged-order-summary { display: flex; min-width: 0; white-space: nowrap; }
+.staged-order-summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.staged-order-summary > span + span { flex: 0 1 auto; max-width: 58%; white-space: pre; }
+@container (max-width: 360px) {
+  .supplies-desktop-active .staged-order-row { grid-template-columns: 28px minmax(0, 1fr) auto 12px; gap: 6px; padding-inline: 8px; }
+  .staged-order-icon { width: 28px; height: 28px; }
+}
+.staged-order-quantity { color: #334155; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.staged-order-quantity strong { color: #0f172a; font-size: 15px; }
+.staged-order-chevron { color: #475569; }
+.staged-order-open { position: absolute; inset: 0; width: 100%; padding: 0; border: 0; background: transparent; cursor: pointer; }
+.staged-order-open:focus-visible { outline: 2px solid #1765c1; outline-offset: -2px; }
+body[data-order-source="shopify"] .supplies-desktop-active .summary {
+  gap: 4px 8px;
+  padding: 6px 12px;
+  border: 0;
+  border-top: 1px solid #e2e8f0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.supplies-desktop-active #cart-total { font-size: 14px; font-weight: 650; white-space: normal; }
+.supplies-desktop-active .staged-order-total { display: inline; }
+.supplies-desktop-active .staged-order-original-total { display: none; }
+.supplies-desktop-active :is(#clear-picked, #order-submit) { min-height: 44px; }
+.supplies-desktop-active .ss-ordering-note { margin: 0; }
+
+#staged-garment-breakdown { margin-bottom: 16px; }
+#staged-garment-breakdown h3 { margin-bottom: 8px; }
+#staged-garment-groups details { border-top: 1px solid #e2e8f0; }
+#staged-garment-groups details:last-child { border-bottom: 1px solid #e2e8f0; }
+#staged-garment-groups summary {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  min-height: 44px;
+  gap: 8px;
+  padding: 8px 4px;
+  color: #0f172a;
+  cursor: pointer;
+  list-style: none;
+}
+#staged-garment-groups summary::-webkit-details-marker { display: none; }
+#staged-garment-groups summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-inline-start: 2px;
+  border-right: 1.5px solid #475569;
+  border-bottom: 1.5px solid #475569;
+  transform: rotate(-45deg);
+}
+#staged-garment-groups details[open] > summary::before { transform: rotate(45deg); }
+#staged-garment-groups summary:hover { background: #f8fafc; }
+#staged-garment-groups summary:focus-visible { outline: 2px solid #1765c1; outline-offset: -2px; }
+#staged-garment-groups summary > span { color: #475569; font-size: 12px; font-variant-numeric: tabular-nums; }
+#staged-garment-groups ul { padding: 0 4px 8px 26px; margin: 0; list-style: none; }
+#staged-garment-groups li { display: flex; justify-content: space-between; gap: 12px; padding-block: 5px; color: #334155; font-size: 13px; }
+#staged-garment-groups li strong { font-variant-numeric: tabular-nums; }
+#staged-order-ledger > summary { min-height: 44px; padding-block: 12px; color: #1765c1; cursor: pointer; }
+
+/* Keep the other desktop Shopify work queues in a stable two-card grid. */
 body[data-order-source="shopify"] .pipeline .cards,
-body[data-order-source="shopify"] .picked-cards,
 body[data-order-source="shopify"] .panel.create.supplies-desktop-active #blanks-section .cards,
 body[data-order-source="shopify"] .panel.fulfillment #print-section .cards {
   grid-template-columns: repeat(2, minmax(0, 1fr));

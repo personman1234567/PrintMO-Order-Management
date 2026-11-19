@@ -66,13 +66,16 @@
     }
     await Promise.all(waiting);
   }
-  function addExclusions(parent, exclusions, unavailable = [], pending = 0) {
+  function addExclusions(parent, exclusions, unavailable = [], pending = 0, cart = false) {
     if (!exclusions.length && !unavailable.length && !pending) return;
     const old = parent.querySelector('details');
     const details = element('details', null, 'garment-cost-exclusions');
     details.open = old?.open || false;
     const count = exclusions.reduce((sum, line) => sum + line.quantity, 0);
-    details.append(element('summary', `${count ? `${count} garments excluded` : 'Estimate incomplete'}${pending ? ` · ${pending} orders loading` : ''}${unavailable.length ? ` · ${unavailable.length} orders unavailable` : ''}`));
+    const garmentLabel = count === 1 ? 'garment' : 'garments';
+    const heading = cart && count ? `Review ${count} unpriced ${garmentLabel}`
+      : count ? `${count} ${garmentLabel} excluded` : 'Estimate incomplete';
+    details.append(element('summary', `${heading}${pending ? ` · ${pending} orders loading` : ''}${unavailable.length ? ` · ${unavailable.length} orders unavailable` : ''}`));
     const list = element('ul');
     exclusions.forEach(line => list.append(element('li', `${line.orderName ? `${line.orderName} · ` : ''}${line.title}${line.variantTitle ? ` · ${line.variantTitle}` : ''} · ${line.quantity} × · ${line.exclusionReason}`)));
     unavailable.forEach(order => list.append(element('li', `${order.name} · Cost unavailable. Retry the estimate.`)));
@@ -85,6 +88,17 @@
     button.onclick = async () => { button.disabled = true; await action(); };
     return button;
   }
+  function placeBoardMetric() {
+    const section = document.getElementById('blanks-section');
+    const summary = document.getElementById('garment-cart-cost');
+    const metric = document.getElementById('garment-cart-metric');
+    if (!section || !summary || !metric) return;
+    const toolbar = document.querySelector('.supplies-desktop-active #blanks-section .cart-view-toolbar');
+    const target = toolbar && !toolbar.hidden ? toolbar : summary;
+    if (metric.parentElement !== target) target.append(metric);
+    metric.hidden = summary.hidden;
+  }
+
   function renderBoard() {
     if (!enabled()) return;
     const selected = cartOrders();
@@ -106,21 +120,38 @@
     const known = values.filter(value => value && value.supplierMinor != null);
     const total = known.reduce((sum, value) => sum + value.supplierMinor, 0);
     const exclusions = values.flatMap(value => (value?.exclusions || []).filter(line => line.supplierQuantity > 0).map(line => ({ ...line, quantity: line.supplierQuantity, orderName: value.orderName })));
-    const incomplete = pending || unavailable.length || exclusions.length;
-    const focusInside = summary.contains(document.activeElement);
-    const focusedExclusions = Boolean(document.activeElement?.closest('.garment-cost-exclusions'));
-    const header = element('summary');
-    header.append(element('span', 'Estimated S&S garments'), element('strong', known.length || !selected.length ? `${money(total)}${incomplete ? ' known subtotal' : ''}` : pending ? 'Loading costs…' : 'Cost unavailable'));
+    const lookupFailed = values.some(value => value?.lookupFailed);
+    const incomplete = pending || unavailable.length || exclusions.length || lookupFailed;
+    const pricedSupplierLines = total > 0 || known.some(value => value.lines?.some(line =>
+      line.supplierQuantity > 0 && line.supplierMinor != null));
+    const haveAmount = (known.length > 0 || !selected.length) &&
+      (pricedSupplierLines || !incomplete);
+    const focused = document.activeElement;
+    const focusInside = summary.contains(focused);
+    const focusedRetry = focused?.matches('.garment-cost-retry');
+    let metric = document.getElementById('garment-cart-metric');
+    if (!metric) {
+      metric = element('div', null, 'garment-cart-metric');
+      metric.id = 'garment-cart-metric';
+      metric.setAttribute('aria-live', 'polite');
+      metric.setAttribute('aria-atomic', 'true');
+      summary.append(metric);
+    }
+    const amount = haveAmount ? money(total) : pending ? 'Calculating…' : 'No prices available';
+    const label = haveAmount && incomplete ? 'Priced garments only' : 'Est. S&S garment cost';
+    if (metric.textContent !== label + amount || !metric.firstElementChild) {
+      metric.replaceChildren(element('span', label),
+        element('strong', amount, haveAmount ? '' : 'garment-cart-status'));
+    }
     const open = summary.querySelector('.garment-cost-exclusions')?.open;
-    const explanation = element('details', null, 'garment-cart-explanation');
-    explanation.open = summary.querySelector('.garment-cart-explanation')?.open || false;
-    explanation.append(header, element('p', sourceCopy, 'garment-cost-source'));
-    summary.replaceChildren(explanation);
-    addExclusions(summary, exclusions, unavailable, pending);
-    if (open && summary.querySelector('.garment-cost-exclusions')) summary.querySelector('.garment-cost-exclusions').open = true;
-    if (!selected.length) summary.append(element('p', 'No orders in S&S Cart.', 'garment-cost-source'));
-    if (unavailable.length || values.some(value => value?.lookupFailed)) summary.append(retryButton(() => load(selected, true)));
-    if (focusInside) (summary.querySelector(focusedExclusions ? '.garment-cost-exclusions > summary' : '.garment-cart-explanation > summary') || header).focus({ preventScroll: true });
+    summary.querySelectorAll('.garment-cost-exclusions, .garment-cost-retry').forEach(node => node.remove());
+    addExclusions(summary, exclusions, unavailable, exclusions.length || unavailable.length ? pending : 0, true);
+    const details = summary.querySelector('.garment-cost-exclusions');
+    if (details) details.open = Boolean(open);
+    if (unavailable.length || lookupFailed) summary.append(retryButton(() => load(selected, true)));
+    placeBoardMetric();
+    if (focusInside) (summary.querySelector(focusedRetry ? '.garment-cost-retry' : 'summary') ||
+      document.querySelector('.cart-view-switch [aria-pressed="true"]'))?.focus({ preventScroll: true });
     const byName = new Map(selected.map(order => [order.name, order]));
     cards.querySelectorAll('.card[data-order-id]').forEach(card => {
       let row = card.querySelector('.garment-card-cost');
@@ -227,7 +258,7 @@
     renderDetail();
     if (!snapshot(order)) load([order]);
   }
-  window.garmentCosts = { refreshBoard, renderBoard, renderDetail, openDetail };
+  window.garmentCosts = { refreshBoard, renderBoard, renderDetail, openDetail, placeBoardMetric };
   document.addEventListener('printmo:detail-items-rendered', () => {
     try { if (detailOrder) openDetail(detailOrder); } catch (_) { renderDetail(); }
   });

@@ -3124,6 +3124,7 @@ const ORDER_SUMMARIES_QUERY = `query PrintMOOrderSummaries($ids: [ID!]!) {
       lineItems(first: 25) {
         nodes {
           id sku title variantTitle quantity currentQuantity customAttributes { key value }
+          product { id }
           originalUnitPriceSet { shopMoney { amount currencyCode } }
         }
         pageInfo { hasNextPage endCursor }
@@ -3137,6 +3138,7 @@ const ORDER_LINE_ITEMS_QUERY = `query PrintMOOrderLineItems($id: ID!, $after: St
     lineItems(first: 25, after: $after) {
       nodes {
         id sku title variantTitle quantity currentQuantity customAttributes { key value }
+        product { id }
         originalUnitPriceSet { shopMoney { amount currencyCode } }
       }
       pageInfo { hasNextPage endCursor }
@@ -3171,6 +3173,7 @@ const ORDER_DETAIL_QUERY = `query PrintMOOrderDetail($id: ID!, $after: String) {
     lineItems(first: 25, after: $after) {
       nodes {
         id sku title variantTitle vendor quantity currentQuantity unfulfilledQuantity requiresShipping customAttributes { key value }
+        product { id }
         originalUnitPriceSet { shopMoney { amount currencyCode } } originalTotalSet { shopMoney { amount currencyCode } } totalDiscountSet { shopMoney { amount currencyCode } } priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount currencyCode } }
         discountAllocations { allocatedAmountSet { shopMoney { amount currencyCode } } }
         taxLines { title rate priceSet { shopMoney { amount currencyCode } } }
@@ -3185,6 +3188,7 @@ const ORDER_DETAIL_LINE_ITEMS_QUERY = `query PrintMOOrderDetailLineItems($id: ID
     lineItems(first: 25, after: $after) {
       nodes {
         id sku title variantTitle vendor quantity currentQuantity unfulfilledQuantity requiresShipping customAttributes { key value }
+        product { id }
         originalUnitPriceSet { shopMoney { amount currencyCode } } originalTotalSet { shopMoney { amount currencyCode } } totalDiscountSet { shopMoney { amount currencyCode } } priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount currencyCode } }
         discountAllocations { allocatedAmountSet { shopMoney { amount currencyCode } } }
         taxLines { title rate priceSet { shopMoney { amount currencyCode } } }
@@ -6540,6 +6544,7 @@ function moneyValue(moneySet, fallbackCurrency) {
 function normalizeLineItem(item) {
     return {
         id: item.id,
+        ...(item.product?.id ? { productId: item.product.id } : {}),
         sku: item.sku || null,
         title: item.title || '',
         variantTitle: item.variantTitle || '',
@@ -7527,6 +7532,7 @@ function normalizePreviewDiscount(discount) {
 function normalizePreviewLineItem(item, fallbackCurrency) {
     return {
         id: item.id,
+        ...(item.product?.id ? { productId: item.product.id } : {}),
         variantId: item.variant?.id || null,
         sku: item.sku || null,
         title: item.title || '',
