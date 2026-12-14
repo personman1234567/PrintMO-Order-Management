@@ -1,5 +1,6 @@
 (() => {
   const desktopQuery = window.matchMedia('(min-width: 901px)');
+  const sourceFilter = window.OrderBoardModel?.sourceFilter;
   const FILTERS = ['all', 'attention', 'stale', 'missing-mockup', 'ready'];
   const SORTS = new Set(['attention', 'oldest', 'newest', 'value']);
   const sourceStates = {
@@ -369,13 +370,17 @@
     });
     const select = document.getElementById('dashboard-sort-select');
     if (select) select.value = state.sort;
+    const sourceSelect = document.getElementById('dashboard-source-select');
+    const source = isShopify() ? sourceFilter?.get() || 'all' : 'all';
+    if (sourceSelect) sourceSelect.value = source;
     const toggle = document.getElementById('pipeline-view-toggle');
     if (!toggle) return;
     const filter = document.querySelector(`[data-dashboard-filter="${state.filter}"]`);
     const filterLabel = filter?.dataset.filterLabel || 'All';
     const sortLabel = select?.selectedOptions[0]?.textContent || 'Newest first';
-    const summary = `${filterLabel === 'All' ? 'All orders' : filterLabel} · ${sortLabel}`;
-    toggle.dataset.modified = String(state.filter !== 'all' || state.sort !== defaultSort());
+    const sourceLabel = source !== 'all' ? sourceSelect?.selectedOptions[0]?.textContent : null;
+    const summary = [filterLabel === 'All' ? 'All orders' : filterLabel, sortLabel, sourceLabel].filter(Boolean).join(' · ');
+    toggle.dataset.modified = String(state.filter !== 'all' || state.sort !== defaultSort() || source !== 'all');
     toggle.title = summary;
     toggle.setAttribute('aria-label', `Pipeline filters and sort: ${summary}`);
   }
@@ -385,6 +390,14 @@
     const popover = document.getElementById('pipeline-view-popover');
     const toolbar = document.getElementById('dashboard-triage-toolbar');
     if (!toggle || !popover || !toolbar) return;
+    const sourceSelect = document.getElementById('dashboard-source-select');
+    const listSource = document.querySelector('#order-list-filters [data-list-filter="source"]');
+    if (sourceFilter && sourceSelect && listSource) {
+      sourceSelect.replaceChildren(...Array.from(listSource.options, option => option.cloneNode(true)));
+      document.getElementById('dashboard-source-control').hidden = false;
+      sourceSelect.addEventListener('change', () => sourceFilter.set(sourceSelect.value));
+      sourceFilter.subscribe(updateViewControls);
+    }
     const toolbarHome = document.createComment('Pipeline toolbar home');
     toolbar.before(toolbarHome);
     document.body.appendChild(popover);
@@ -433,6 +446,7 @@
     document.getElementById('pipeline-view-reset').addEventListener('click', () => {
       state.filter = 'all';
       state.sort = defaultSort();
+      sourceFilter?.set('all');
       applyDashboardTriage();
     });
     document.addEventListener('pointerdown', event => {
@@ -528,6 +542,7 @@
     }
   }
 
+  window.applyOrderManagerPipelineTriage = applyDashboardTriage;
   patchCardFactories();
   document.addEventListener('DOMContentLoaded', () => {
     wireControls();

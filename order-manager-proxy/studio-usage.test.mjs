@@ -21,6 +21,121 @@ function setup(summary = [], buckets = []) {
   return { handler, calls };
 }
 
+const RIBBON_TREE = 'a893da68-2179-4afa-bd1a-e4a0fde4fc1f';
+const SANTA_FAVORITE = 'edc7b4d9-e0a2-4857-af23-64536dd1d640';
+const BIRTHDAY_BASH = '642aeaf6-2a2c-4e9a-b194-77749f3b803c';
+const templateTracking = { ...env, STUDIO_TEMPLATE_USAGE_FROM: '2026-11-15T10:00:00.125Z' };
+function templateRow(templateOperation, events, publicTemplateId = '', templateControl = '') {
+  return { templateOperation, publicTemplateId, templateControl, events, retainedRows: 1, maxInterval: events };
+}
+function templateSetup(rows = []) {
+  const calls = [];
+  const handler = createStudioUsageHandler({ now: () => NOW, fetcher: async (_url, { body }) => {
+    calls.push(body);
+    if (body.includes('AS templateOperation')) return rows instanceof Response ? rows.clone() : provider(rows);
+    if (body.includes('AS bucket')) return provider([]);
+    const [, latestReceivedAt] = body.match(/timestamp >= toDateTime\('([^']+)'\)/);
+    return provider([{ ...row('designer.session_started', 7), latestReceivedAt }]);
+  } });
+  return { handler, calls };
+}
+
+test('shopper template estimates count every operation and rank only public catalog IDs', async () => {
+  const { handler, calls } = templateSetup([
+    templateRow('browse_open', 10), templateRow('search_results', 3), templateRow('search_no_results', 2),
+    templateRow('use_click', 8, RIBBON_TREE), templateRow('apply_success', 4, RIBBON_TREE),
+    templateRow('personalized', 3, RIBBON_TREE), templateRow('apply_failure', 2),
+    templateRow('use_click', 9, SANTA_FAVORITE), templateRow('apply_success', 5, SANTA_FAVORITE),
+    templateRow('use_click', 10, BIRTHDAY_BASH), templateRow('apply_success', 6, BIRTHDAY_BASH),
+    templateRow('apply_success', 2), templateRow('personalize_option', 11, '', 'design_color'),
+    templateRow('collection_select', 6, '', 'christmas'), templateRow('collection_select', 3, '', 'new-years'),
+    templateRow('collection_select', 2), templateRow('shortcut_select', 4, '', 'name'),
+    templateRow('side_select', 3, '', 'back'),
+  ]);
+  const response = await handler(request(), templateTracking);
+  assert.equal(response.status, 200);
+  const { templates, totals, sampling } = await response.json();
+  assert.equal(totals.opens, 7);
+  assert.equal(sampling.estimatedEvents, 7);
+  assert.equal(templates.status, 'ready');
+  assert.equal(templates.from, '2026-11-15T10:00:01.000Z');
+  assert.equal(templates.coverage, 'partial');
+  assert.deepEqual(templates.operations, { browse_open: 10, collection_select: 11, shortcut_select: 4,
+    search_results: 3, search_no_results: 2, preview_play: 0, side_select: 3, use_click: 27,
+    apply_success: 17, apply_failure: 2, personalized: 3, personalize_option: 11 });
+  assert.deepEqual(templates.controls, {
+    collection_select: { christmas: 6, 'new-years': 3 }, shortcut_select: { name: 4 },
+    side_select: { back: 3 }, personalize_option: { design_color: 11 },
+  });
+  assert.deepEqual(templates.topTemplates, [
+    { id: BIRTHDAY_BASH, name: 'Birthday Bash Piñata', useClicks: 10, applied: 6, personalized: 0 },
+    { id: SANTA_FAVORITE, name: 'Santa’s Favorite', useClicks: 9, applied: 5, personalized: 0 },
+    { id: RIBBON_TREE, name: 'Ribbon Tree Family Christmas', useClicks: 8, applied: 4, personalized: 3 },
+  ]);
+  const sql = calls.find(query => query.includes('AS templateOperation'));
+  assert.match(sql, /SUM\(_sample_interval\)/);
+  assert.ok(sql.includes(BIRTHDAY_BASH));
+  assert.match(sql, /blob3 = 'production' AND blob19 = 'external'/);
+  assert.match(sql, /blob12 IN \('desktop','mobile'\)/);
+  assert.match(sql, /blob1 = 'designer.customer_template.interaction'/);
+  assert.ok(sql.includes('toUInt32(timestamp) >= ' + Date.parse(templates.from) / 1000));
+  assert.match(sql, /if\(blob14 IN \([^)]*\) AND blob17 IN \([^)]*\), blob17, ''\)/);
+  assert.match(sql, /blob14 = 'collection_select' AND blob7 IN \('all','reunions','birthdays','school','sports','work','fundraisers','church','trips','christmas','new-years'\)/);
+  assert.match(sql, /blob14 = 'side_select' AND blob7 IN \('front','back'\)/);
+  assert.match(sql, /blob7, ''\) AS templateControl/);
+  assert.match(sql, /GROUP BY templateOperation,publicTemplateId,templateControl LIMIT \d+ FORMAT JSON/);
+  assert.doesNotMatch(sql, /blob5|blob6|blob10|blob20|identityHash|customerId|sessionId/);
+});
+
+test('coverage distinguishes prelaunch periods, covered zero counts and comparison boundaries', async () => {
+  const { handler, calls } = templateSetup();
+  for (const value of [null, before, '2026-11-17T00:00:00.000Z', "2026-11-15T06:00:00Z' OR 1=1"]) {
+    const response = await handler(request(), { ...env, STUDIO_TEMPLATE_USAGE_FROM: value });
+    const report = (await response.json()).templates;
+    assert.equal(report.status, 'not-tracked');
+    assert.equal(report.operations, null);
+  }
+  assert.ok(calls.every(query => !query.includes('AS templateOperation')));
+  const response = await handler(request({ compareAfter: '2026-11-14T06:00:00Z', compareBefore: after }),
+    { ...env, STUDIO_TEMPLATE_USAGE_FROM: after });
+  assert.equal(response.status, 200);
+  const report = await response.json();
+  assert.equal(report.templates.status, 'ready');
+  assert.equal(report.templates.coverage, 'complete');
+  assert.equal(report.templates.operations.apply_success, 0);
+  assert.deepEqual(report.templates.topTemplates, []);
+  assert.equal(report.comparison.templates.status, 'not-tracked');
+  assert.equal(report.comparison.templates.operations, null);
+  assert.equal(calls.filter(query => query.includes('AS templateOperation')).length, 1);
+});
+
+test('unavailable or unsafe template rows leave all existing Studio usage available', async () => {
+  const malformed = [
+    new Response('private provider debug info', { status: 500 }),
+    [templateRow('browse_open', 1), templateRow('browse_open', 2)],
+    [templateRow('apply_success', 1, 'private identity')],
+    [templateRow('apply_failure', 1, RIBBON_TREE)],
+    [templateRow('side_select', 1, '', 'private identity')],
+    [templateRow('side_select', 1, '', 'wording')],
+    [templateRow('browse_open', 1, '', 'front')],
+    [templateRow('side_select', 1, '', 'front'), templateRow('side_select', 2, '', 'front')],
+    [templateRow('unknown', 1)],
+    [templateRow('apply_success', -1)],
+    Array.from({ length: 1000 }, () => templateRow('browse_open', 1)),
+  ];
+  for (const rows of malformed) {
+    const { handler } = templateSetup(rows);
+    const response = await handler(request(), templateTracking);
+    assert.equal(response.status, 200);
+    const report = await response.json();
+    assert.equal(report.totals.opens, 7);
+    assert.equal(report.templates.status, 'unavailable');
+    assert.equal(report.templates.operations, null);
+    assert.equal(report.templates.controls, null);
+    assert.doesNotMatch(JSON.stringify(report), /private provider debug info|private identity/);
+  }
+});
+
 test('weighted event estimates and categorical intake stay distinct from people and payments', async () => {
   const summary = [row('designer.session_started', 10), row('designer.upload.accepted', 3, 'local-upload'),
     row('designer.upload.accepted', 2, 'ai-generated'), row('designer.upload.accepted', 4, 'library'),

@@ -39,7 +39,9 @@ function fixture() {
   fs.writeFileSync(path.join(web, 'renderer.js'), 'source-web-renderer');
   const run = (cwd, file, args, env) => {
     if (path.basename(file) === 'build-placement-editor.js') {
-      fs.mkdirSync(args[1], { recursive: true }); fs.writeFileSync(path.join(args[1], 'index.html'), 'isolated-editor');
+      const output = args[args.indexOf('--output') + 1];
+      fs.mkdirSync(output, { recursive: true });
+      fs.writeFileSync(path.join(output, 'index.html'), args.includes('--browse-preview') ? 'isolated-browse-preview' : 'isolated-editor');
     } else {
       const result = spawnSync(process.execPath, [file, ...args], { cwd, env, encoding: 'utf8' });
       assert.equal(result.status, 0, result.stderr);
@@ -54,6 +56,7 @@ test('fresh artifacts mirror the existing required/exclusion contract, preserve 
   const first = native.buildArtifact({ root: f.dir, env: { SHOPIFY_API_KEY: 'public-fixture-key' }, release: '123', run: f.run });
   const second = native.buildArtifact({ root: f.dir, env: { SHOPIFY_API_KEY: 'public-fixture-key' }, release: '123', run: f.run });
   assert.notEqual(first.output, second.output); assert(fs.existsSync(first.output));
+  assert.equal(fs.readFileSync(path.join(first.output, 'browse-preview/index.html'), 'utf8'), 'isolated-browse-preview');
   assert.throws(() => native.assertArtifactPath(f.dir, first.output));
   assert.equal(fs.readFileSync(path.join(first.output, 'renderer.js'), 'utf8'), 'root-renderer');
   assert.equal(fs.readFileSync(path.join(f.web, 'renderer.js'), 'utf8'), 'source-web-renderer');

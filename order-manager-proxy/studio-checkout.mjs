@@ -157,5 +157,5 @@ export async function handleStudioCheckoutRequest(request,env,deps,providedServi
   if(['items','quantities','designs','services','merchandise','selection','configurations'].some(k=>body[k]!==undefined))fail('ORDER_CHANGED','Refresh the order price after changing the order.',409);
   const fresh=await freshQuote(env,deps,service,snapshot);
   if(fresh.quote.quoteId!==snapshot.quoteId)fail('PRICE_CHANGED','The price or print setup changed. Refresh the order price.',409);
-  return completePreparedCheckout(request,env,deps,service,id,fresh.document,{...body,quantities:snapshot.quantities},fresh.quote,{studioActivity:true});
+  return completePreparedCheckout(request,env,deps,service,id,fresh.document,{...body,quantities:snapshot.quantities},fresh.quote,{studioActivity:true,allowDiscountCodesInCheckout:!fresh.merchandise});
 }

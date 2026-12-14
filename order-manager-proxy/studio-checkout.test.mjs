@@ -56,6 +56,9 @@ test('ordinary image, text, and no-art exports attach only to their garment line
   f.state.failUpload=1;
   await assert.rejects(f.checkout(q,files),/Temporary production/);assert.equal(f.created.length,1);assert.equal(f.ready.length,0);
   const result=await f.checkout(q,files);assert.match(result.checkoutUrl,/invoice\/1$/);assert.equal(f.created.length,1);
+  assert.equal(f.created[0].allowDiscountCodesInCheckout,true);
+  assert.equal(f.created[0].acceptAutomaticDiscounts,false);
+  assert.deepEqual(f.created[0].discountCodes,[]);
   assert.deepEqual(f.uploads.map(v=>[v.role,v.placement,v.lines]),[['design','front',['line-0']],['mockup','other',['line-0']],['mobile-preview','front',['line-0']],['design','back',['line-2']]]);
   assert.equal(f.uploads[0].text,'<svg>IMAGE FRONT</svg>');assert.match(f.uploads[3].text,/TEXT BACK/);
   assert.equal(f.created[0].lineItems.at(-1).customAttributes.find(v=>v.key==='_artwork_service').value,'background-removal');

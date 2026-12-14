@@ -1,5 +1,49 @@
 // Purchase membership is app data. Production changes use the incumbent canonical CAS handler.
 const fail = (code, message, status = 400) => { throw Object.assign(new Error(message), { code, status }); };
+
+// Only an explicitly confirmed *last* physical receipt may advance an order.
+// No supplier status, display-name lookup, or client-supplied quantity is evidence here.
+export function receiptCanAdvance({ order, state, gid }, receipt, patch) {
+  if (!order || order.id !== gid || order.displayFinancialStatus !== 'PAID'
+    || order.displayFulfillmentStatus !== 'UNFULFILLED' || order.cancelledAt || order.closedAt
+    || state.stage !== 'blanks_ordered' || state.archivedAt || state.bundleId || state.printedCount !== 0
+    || state.attention?.required !== false || state.attention?.reasons?.length !== 0) return false;
+  const ready = state.readiness;
+  if (receipt === 'apparel') return patch.blanksStatus === 1 && !ready.blanksReady && ready.printsReady === true;
+  return receipt === 'prints' && patch.printsStatus === 1 && !ready.printsReady && ready.blanksReady === true;
+}
+
+// Verify the original Shopify line, SKU and quantity, including any stock pulled
+// from the shelf. A shared or edited line without a confirmed allocation stays in review.
+export function receiptMatchesLines(batch, gid, lines, claims, garmentItem) {
+  const members = batch?.orders?.filter(member => member.orderId === gid);
+  if (members?.length !== 1 || !members[0].fullyAccounted || !Array.isArray(lines)) return false;
+  const member = members[0], needed = new Map();
+  if (batch.orders.filter(row => row.name === member.name).length !== 1) return false;
+  for (const line of batch.manifest || []) {
+    for (const part of line.orderLines || []) {
+      if (part.orderId !== gid && part.orderName !== member.name) continue;
+      if (part.orderId !== gid || part.orderName !== member.name || !line.allocationConfirmed
+        || !Number.isInteger(part.expectedQty) || part.expectedQty < 1 || part.accountedQty !== part.expectedQty
+        || !Number.isInteger(line.receivedQty) || line.receivedQty < line.accountedQty || line.accountedQty < part.expectedQty
+        || !part.lineId || !part.sku || part.sku !== line.sku || needed.has(part.lineId)) return false;
+      needed.set(part.lineId, part);
+    }
+  }
+  if (!needed.size || claims.some(c => c.qty !== c.pulled_qty || !lines.some(line =>
+    line.id === c.line_item_gid && line.sku === c.sku && line.variant?.id === c.variant_gid))) return false;
+  for (const line of lines) {
+    if (!garmentItem(line)) continue;
+    const claim = claims.find(c => c.line_item_gid === line.id);
+    const qty = Number(line.currentQuantity ?? line.quantity) - (claim?.qty || 0);
+    if (qty === 0) continue;
+    const id = 'line:' + line.id, part = needed.get(id);
+    if (!part || !line.id || part.sku !== line.sku || part.expectedQty !== qty) return false;
+    needed.delete(id);
+  }
+  return needed.size === 0;
+}
+
 export function orderedDate(value, fallback = new Date()) {
   const date = value === undefined || value === '' ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(fallback) : value;
   if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(`${date}T00:00:00Z`)) || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date)
@@ -12,6 +56,7 @@ export function materialBatchLabel(kind, value, stamp = new Date()) {
   return value?.trim() || `${kind === 'prints' ? 'Prints' : 'Apparel'} · ${new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(stamp)}`;
 }
 const validId = id => typeof id === 'string' && /^[A-Za-z0-9-]{8,80}$/.test(id);
+const BATCH_REVIEW_CONCURRENCY = 4;
 export function createPrintBatchService(db, shopId, { readOrder, mutateOrder, now = () => new Date() }) {
   async function row(id) {
     if (!validId(id)) fail('INVALID_BATCH', 'Choose a saved print batch.');
@@ -37,11 +82,16 @@ export function createPrintBatchService(db, shopId, { readOrder, mutateOrder, no
       return get(body.id);
     }
     const members = [];
-    for (const id of ids) {
-      const order = await readOrder(id);
-      if (!order.eligible || order.ready || (body.mode === 'saved-sheet' ? !order.savedSheet || order.ordered : !order.ordered))
-        fail('PRINT_STATUS_CHANGED', 'A selected order changed. Refresh and review its current print status.', 409);
-      members.push({ orderKey: id, name: order.name, ordered: body.mode === 'ordered', inHand: false, message: '' });
+    // Membership review only reads Shopify. The later mutation still rechecks each order.
+    for (let offset = 0; offset < ids.length; offset += BATCH_REVIEW_CONCURRENCY) {
+      const group = ids.slice(offset, offset + BATCH_REVIEW_CONCURRENCY);
+      const reviewed = await Promise.all(group.map(async id => {
+        const order = await readOrder(id);
+        if (!order.eligible || order.ready || (body.mode === 'saved-sheet' ? !order.savedSheet || order.ordered : !order.ordered))
+          fail('PRINT_STATUS_CHANGED', 'A selected order changed. Refresh and review its current print status.', 409);
+        return { orderKey: id, name: order.name, ordered: body.mode === 'ordered', inHand: false, message: '' };
+      }));
+      members.push(...reviewed);
     }
     const stamp = now().toISOString();
     const batch = { id: body.id, label: materialBatchLabel('prints', body.label, now()), orderedDate: orderedDate(body.orderedDate, now()), createdAt: stamp, updatedAt: stamp, createdBy: actor, mode: body.mode, fingerprint, members };
@@ -104,6 +154,7 @@ export function createPrintBatchService(db, shopId, { readOrder, mutateOrder, no
           if (!order.eligible) throw new Error('This order is no longer active. Review it individually.');
           if (body.action === 'receive' && !member.ordered) throw new Error('Finish marking this batch Ordered first.');
           const already = body.action === 'receive' ? order.ready : order.ordered && !order.savedSheet;
+          let movedToPrint = false;
           if (!already) {
             if (body.action === 'receive' ? !order.ordered : !order.savedSheet || order.ready) throw new Error('Print status changed. Review this order individually.');
             // The initial expected version is durable before dispatch. A retry uses the same canonical intent.
@@ -112,15 +163,21 @@ export function createPrintBatchService(db, shopId, { readOrder, mutateOrder, no
               if (body.retryReviewed !== true) throw new Error('Print status needs a reviewed retry. Refresh this batch and confirm the retry.');
               delete member[key]; member.attempt = (member.attempt || 0) + 1; delete member.retryConflict;
             }
+            if (key === 'receiveVersion' && member[key] === undefined) member.moveReadyToPrint = body.moveReadyToPrint === true;
             member[key] ??= order.version;
             await persist();
-            await mutateOrder(member.orderKey, member[key], body.action === 'receive' ? { prints_status: 1 } : { prints_ordered: 1, prints_on_saved_sheet: false }, `material-${body.id}-${body.action}-${member.orderKey.split('/').pop()}-${member.attempt || 0}`, actor);
+            const allowMove = body.action === 'receive' && member.moveReadyToPrint === true;
+            const result = await mutateOrder(member.orderKey, member[key], body.action === 'receive' ? { prints_status: 1 } : { prints_ordered: 1, prints_on_saved_sheet: false }, `material-${body.id}-${body.action}-${member.orderKey.split('/').pop()}-${member.attempt || 0}`, actor, allowMove);
+            movedToPrint = allowMove && order.stage === 'blanks_ordered' && result?.production?.stage === 'print';
           }
           const verified = await readOrder(member.orderKey);
           if (!verified.eligible || !(body.action === 'receive' ? verified.ready : verified.ordered))
             throw new Error('Print status changed after the save. Refresh and review this order.');
           member.ordered = true;
-          if (body.action === 'receive') member.inHand = true;
+          if (body.action === 'receive') {
+            member.inHand = true;
+            if (movedToPrint && verified.stage === 'print') member.movedToPrint = true;
+          }
         } catch (error) {
           if (error.code === 'VERSION_CONFLICT') member.retryConflict = true;
           member.message = ['VERSION_CONFLICT','SYNC_PENDING'].includes(error.code) ? 'Save needs review. Refresh the order before retrying.' : error.message?.startsWith('This order') || error.message?.startsWith('Print status') || error.message?.startsWith('Finish marking') ? error.message : 'Save not confirmed. Refresh and review this order before retrying.';

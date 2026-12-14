@@ -5,6 +5,7 @@ let shopifyIdTokenCache = null;
 let shopifyIdTokenLoad = null;
 const SHOPIFY_CONTEXT_WAIT_MS = 3000;
 const SHOPIFY_CONTEXT_POLL_MS = 50;
+const SHOPIFY_ID_TOKEN_TIMEOUT_MS = 5000;
 
 function shopifyContextError(code, message) {
   const error = new Error(message);
@@ -58,7 +59,13 @@ async function getShopifyIdToken({ force = false } = {}) {
   if (shopifyIdTokenLoad) return shopifyIdTokenLoad;
   shopifyIdTokenLoad = (async () => {
     await waitForShopifyIdTokenApi();
-    const token = await window.shopify.idToken();
+    let timeout;
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(shopifyContextError('SHOPIFY_AUTH_TIMEOUT',
+        'Shopify sign-in is taking too long. Try again.')), SHOPIFY_ID_TOKEN_TIMEOUT_MS);
+    });
+    const token = await Promise.race([Promise.resolve().then(() => window.shopify.idToken()), deadline])
+      .finally(() => clearTimeout(timeout));
     if (!token) throw new Error("Shopify authentication did not return an ID token.");
     const declaredExpiry = shopifyIdTokenExpiry(token);
     const safeDeclaredExpiry = declaredExpiry > now ? declaredExpiry - 10000 : now + 15000;
@@ -75,6 +82,26 @@ async function getShopifyIdToken({ force = false } = {}) {
     return await shopifyIdTokenLoad;
   } finally {
     shopifyIdTokenLoad = null;
+  }
+}
+
+async function getRequestIdToken(force, signal) {
+  const load = () => getShopifyIdToken({ force }).catch(error => {
+    if (error?.code) throw error;
+    throw shopifyContextError('SHOPIFY_AUTH_FAILED', 'Shopify sign-in could not be confirmed. Try again.');
+  });
+  if (!signal) return load();
+  const authTimeout = () => shopifyContextError('SHOPIFY_AUTH_TIMEOUT', 'Shopify sign-in is taking too long. Try again.');
+  if (signal.aborted) throw authTimeout();
+  let abort;
+  const deadline = new Promise((_, reject) => {
+    abort = () => reject(authTimeout());
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([load(), deadline]);
+  } finally {
+    signal.removeEventListener('abort', abort);
   }
 }
 
@@ -99,7 +126,7 @@ async function apiFetch(path, opts = {}) {
     headers.set("Content-Type", "application/json");
   }
   const request = async (forceToken = false) => {
-    const token = await getShopifyIdToken({ force: forceToken });
+    const token = await getRequestIdToken(forceToken, rest.signal);
     headers.set("Authorization", `Bearer ${token}`);
     return fetch(`${API_BASE}${path}`, {
       ...rest,
@@ -184,6 +211,7 @@ const candidateAssetObjectUrls = new Map();
 const candidateAssetObjectUrlLoads = new Map();
 const candidateCatalogPreviewLoads = new Map();
 const candidateMutationChains = new Map();
+const detachedPrintReceipts = new Map();
 // Visible mockups receive their signed URLs immediately; the browser owns
 // HTTP scheduling and decoding instead of a detached-image timeout queue.
 const ASSET_HYDRATION_CONCURRENCY = 6;
@@ -416,6 +444,7 @@ function candidateOrderToBoard(order = {}, { register = true } = {}) {
     _capabilities: order.capabilities || {},
     _version: Number(production.version || 0),
     productionStage: production.stage || "received",
+    blanksPo: Array.isArray(production.blanksPo) ? production.blanksPo : [],
     name,
     orderNumber: String(displayName).replace(/^#/, ""),
     receivedAt: order.createdAt,
@@ -695,6 +724,19 @@ async function loadCandidateQueue({ refresh = false, onPage } = {}) {
   const loadGeneration = ++candidateQueueLoadGeneration;
   const loadStartedAt = candidatePerfNow();
   const records = [];
+  let mapped = [];
+  const mapRecords = () => records.map(record => {
+    const next = candidateOrderToBoard(record, { register: false });
+    const key = candidateIdentity(next);
+    const indexed = candidateOrdersByIdentity.get(key)?.canonical.production;
+    const receipt = detachedPrintReceipts.get(key);
+    if (receipt && next._version >= productionVersion(receipt)) detachedPrintReceipts.delete(key);
+    const saved = receipt && (!indexed || productionVersion(receipt) > productionVersion(indexed)) ? receipt : indexed;
+    if (saved && productionVersion(saved) > next._version) {
+      applyCandidateProduction(next, saved, { publish: false });
+    }
+    return next;
+  });
   const hydrationRun = ++candidateAssetHydrationRun;
   let hydrationChain = Promise.resolve();
   let pageIndex = 0;
@@ -722,25 +764,14 @@ async function loadCandidateQueue({ refresh = false, onPage } = {}) {
     const query = buildQuery({ limit: 50, cursor, refresh: refresh ? 1 : undefined });
     const page = await apiFetch(`/order-manager/v1/orders${query}`, { method: "GET" });
     if (loadGeneration !== candidateQueueLoadGeneration) return [];
-    const pageRecords = Array.isArray(page?.data) ? page.data : [];
+    if (!Array.isArray(page?.data)) throw new Error('The order board did not return a complete page.');
+    const pageRecords = page.data;
     records.push(...pageRecords);
     cursor = page?.pageInfo?.nextCursor || "";
     pageIndex += 1;
     const pageNumber = pageIndex;
 
     applyCandidateCachedAssetUrls(pageRecords);
-    const mapped = records.map(record => {
-      const next = candidateOrderToBoard(record, { register: false });
-      const current = candidateOrdersByIdentity.get(candidateIdentity(next));
-      if (current && current._version > next._version) {
-        applyCandidateProduction(next, current.canonical.production, { publish: false });
-      }
-      return next;
-    });
-    candidateOrdersByName.clear();
-    candidateOrdersByIdentity.clear();
-    mapped.forEach(registerCandidate);
-
     const hasMore = Boolean(cursor && records.length < 500);
     candidatePerfLog("queue-page-ready", {
       generation: loadGeneration,
@@ -752,6 +783,8 @@ async function loadCandidateQueue({ refresh = false, onPage } = {}) {
     });
 
     if (typeof onPage === "function") {
+      mapped = mapRecords();
+      mapped.forEach(registerCandidate);
       await onPage(mapped, {
         generation: loadGeneration,
         page: pageNumber,
@@ -776,9 +809,12 @@ async function loadCandidateQueue({ refresh = false, onPage } = {}) {
     }).catch(error => console.warn("Unable to hydrate Shopify board previews", error));
   } while (cursor && records.length < 500);
 
-  // Return the objects registered on the last page, including acknowledged
-  // mutations made while enumeration or detached hydration was in flight.
-  const mapped = records.map(record => candidateOrdersByIdentity.get(candidateIdentity(candidateOrderToBoard(record, { register: false }))));
+  // Prune only after a complete read. A failed page must not evict cards
+  // still visible from the previous snapshot.
+  if (typeof onPage !== "function") mapped = mapRecords();
+  candidateOrdersByName.clear();
+  candidateOrdersByIdentity.clear();
+  mapped.forEach(registerCandidate);
   candidatePerfLog("queue-load-complete", {
     generation: loadGeneration,
     pages: pageIndex,
@@ -970,11 +1006,14 @@ async function performCandidateOrderUpdate(name, patch, options = {}) {
 }
 
 function updateCandidateOrder(name, patch, options = {}) {
-  const chainKey = candidateIdentity(candidateByName(name));
+  return queueCandidateMutation(candidateIdentity(candidateByName(name)), () => performCandidateOrderUpdate(name, patch, options),
+    options.trackSave !== false && Boolean(patch && Object.keys(patch).length));
+}
+
+function queueCandidateMutation(chainKey, operation, trackSave) {
   const previous = candidateMutationChains.get(chainKey) || Promise.resolve();
-  const task = () => previous.catch(() => {}).then(() => performCandidateOrderUpdate(name, patch, options));
-  const next = window.dashboardMotion?.trackSave && patch && Object.keys(patch).length
-    ? window.dashboardMotion.trackSave(task) : task();
+  const task = () => previous.catch(() => {}).then(operation);
+  const next = trackSave && window.dashboardMotion?.trackSave ? window.dashboardMotion.trackSave(task) : task();
   const settled = next.catch(() => {}).finally(() => {
     if (candidateMutationChains.get(chainKey) === settled) candidateMutationChains.delete(chainKey);
   });
@@ -1014,9 +1053,24 @@ window.api.saveManagedStorefrontDetails = (id,input,{signal}={}) => storefrontMa
 window.api.getManagedStorefrontProducts = (id,{after,signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/products'+buildQuery({after}),{method:'GET',signal});
 window.api.getManagedStorefrontProduct = (id,productId,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/products/'+encodeURIComponent(productId),{method:'GET',signal});
 window.api.saveManagedStorefrontProduct = (id,productId,input,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/products/'+encodeURIComponent(productId),{method:'PUT',body:JSON.stringify(input),signal});
+window.api.getManagedStorefrontLaunch = (id,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/launch',{method:'GET',signal});
+window.api.saveManagedStorefrontLaunch = (id,input,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/launch',{method:'PUT',body:JSON.stringify(input),signal});
+window.api.publishManagedStorefront = (id,input,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/launch/publish',{method:'POST',body:JSON.stringify(input),signal});
+window.api.saveManagedStorefrontBuyerChecks = (id,input,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/launch/verification',{method:'PUT',body:JSON.stringify(input),signal});
 window.api.getManagedStorefrontWork = (id,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/work',{method:'GET',signal});
 window.api.newManagedStorefrontProduct = (id,input,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/products/new',{method:'POST',body:JSON.stringify(input),signal});
 window.api.createManagedStorefrontProduct = (id,planId,input,{signal}={}) => storefrontManagementFetch('/'+encodeURIComponent(id)+'/products/'+encodeURIComponent(planId)+'/create',{method:'POST',body:JSON.stringify(input),signal});
+const browseMenuPath = '/order-manager/v1/browse-menu';
+function browseMenuFetch(path, options) {
+  if (!isShopifyCandidateView()) return Promise.reject(Object.assign(new Error('Browse Templates is available in the Shopify workspace.'), { status: 403 }));
+  return apiFetch(browseMenuPath + path, options);
+}
+window.api.getBrowseMenu = ({ signal } = {}) => browseMenuFetch('', { method: 'GET', signal });
+window.api.saveBrowseMenu = (input, { signal } = {}) => browseMenuFetch('', { method: 'PUT', body: JSON.stringify(input), signal });
+window.api.getBrowseMenuPreviewAsset = (path, { signal } = {}) => {
+  if (!/^\/release\/[a-z0-9-]{1,100}\?[^#\s]{1,500}$/i.test(path)) return Promise.reject(Object.assign(new Error('Invalid preview request.'), { status: 400 }));
+  return browseMenuFetch(path, { method: 'GET', rawResponse: true, signal });
+};
 window.api.getStorefrontSetupAccess = ({signal}={}) => storefrontSetupFetch('/access',{method:'GET',signal});
 window.api.getStorefrontSetupBranding = (id,{signal}={}) => storefrontSetupFetch('/drafts/'+encodeURIComponent(id)+'/branding',{method:'GET',signal});
 window.api.getStorefrontSetupExecution = (id,{signal}={}) => storefrontSetupFetch('/drafts/'+encodeURIComponent(id)+'/execution',{method:'GET',signal});
@@ -1153,21 +1207,22 @@ window.api.deleteOrderDesignAsset = async (assetId, side) => {
 // Production metadata is separate from commerce. Shopify state remains in its
 // canonical metafield; explicitly enrolled provider pilots use provider-owned
 // D1 state. Candidate edits remain Redis-free in both cases.
-window.api.getProductionMetadata = async (orderId) => {
+window.api.getProductionMetadata = async (orderId, { signal } = {}) => {
   if (!orderId) throw new Error("An order ID is required");
   return apiFetch(
     `/order-manager/v1/orders/${encodeURIComponent(orderId)}/production`,
-    { method: "GET" }
+    { method: "GET", signal }
   );
 };
 
-window.api.updateProductionMetadata = async (orderId, payload = {}) => {
+window.api.updateProductionMetadata = async (orderId, payload = {}, { signal } = {}) => {
   if (!orderId) throw new Error("An order ID is required");
   return apiFetch(
     `/order-manager/v1/orders/${encodeURIComponent(orderId)}/production`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
+      signal,
     }
   );
 };
@@ -1316,14 +1371,206 @@ window.api.setArtworkReference = async (orderId, assetId, side, referenceOnly) =
     { shopifyOnly: true });
 };
 
+function progressConflict(current) {
+  return Object.assign(new Error('The saved quantity or printable total changed. Review the current count before saving again.'), {
+    code: 'PRINT_PROGRESS_CONFLICT',
+    status: 409,
+    details: { current }
+  });
+}
+
+const PRINT_PROGRESS_REQUEST_TIMEOUT_MS = 10000;
+
+async function requestPrintProgress(operation) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PRINT_PROGRESS_REQUEST_TIMEOUT_MS);
+  try {
+    return await operation(controller.signal);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function progressAuthFailed(error) {
+  return error?.status === 401 || /^SHOPIFY_(AUTH|CONTEXT)_/.test(error?.code || '');
+}
+
+function progressAuthError() {
+  return Object.assign(new Error('Shopify sign-in needs attention. Open Order Manager from Shopify Admin and try again.'), {
+    code: 'PRINT_PROGRESS_AUTH_REQUIRED',
+    status: 401
+  });
+}
+
+function progressUnconfirmed(request, error) {
+  const authRequired = progressAuthFailed(error);
+  const requiresReview = error?.code === 'VERSION_CONFLICT' && validPrintProgress(error.details?.current);
+  const message = authRequired
+    ? 'Restore your Shopify sign-in, then retry to confirm the same print save.'
+    : 'Print progress could not be confirmed. Retry to check the same save.';
+  return Object.assign(new Error(message), {
+    code: requiresReview ? 'PRINT_PROGRESS_CONFLICT' : 'PRINT_PROGRESS_UNCONFIRMED',
+    authRequired,
+    requiresReview,
+    details: error?.details,
+    retryRequest: request
+  });
+}
+
+function progressOutcomeUnknown(error) {
+  return !progressAuthFailed(error) && (!error?.status || error.status === 408 || error.status >= 500);
+}
+
+function productionVersion(production) {
+  return production?.version ?? production?.revision;
+}
+
+function validPrintProgress(production) {
+  return Number.isInteger(productionVersion(production)) && Number.isInteger(production?.printedCount);
+}
+
+function publishCandidateProgress(chainKey, production) {
+  const current = candidateOrdersByIdentity.get(chainKey);
+  if (!current) {
+    const prior = detachedPrintReceipts.get(chainKey);
+    if (productionVersion(prior) > productionVersion(production)) return prior;
+    detachedPrintReceipts.set(chainKey, production);
+    return production;
+  }
+  const cached = current.canonical.production;
+  if (productionVersion(cached) > productionVersion(production)) return cached;
+  try {
+    applyCandidateProduction(current, production);
+  } catch (error) {
+    console.warn('Unable to update the board after saving print progress', error);
+  }
+  return production;
+}
+
+function progressReadOnly(current) {
+  return Object.assign(new Error('This order is read-only.'), {
+    code: 'PRINT_PROGRESS_READ_ONLY',
+    status: 403,
+    details: { current }
+  });
+}
+
+function makePrintProgressRequest(chainKey, input, current, afterConflict = false) {
+  if (current?.archivedAt) throw progressReadOnly(current);
+  const { mode, baseCount, baseTotal, progress } = input;
+  const savedCount = current?.printedCount;
+  const savedTotal = current?.garmentCount;
+  const totalChanged = Number.isInteger(baseTotal) && Number.isInteger(savedTotal) && savedTotal !== baseTotal;
+  const countChanged = savedCount !== baseCount;
+  if (!validPrintProgress(current) || totalChanged || (afterConflict && !Number.isInteger(savedTotal))
+      || (countChanged && mode === 'absolute')) throw progressConflict(current);
+
+  let target = progress;
+  if (countChanged) {
+    const delta = progress - baseCount;
+    target = savedCount + delta;
+    if (!Number.isInteger(savedTotal) || !Number.isInteger(delta) || delta <= 0 || target > savedTotal) {
+      throw progressConflict(current);
+    }
+  }
+  return {
+    chainKey,
+    mode,
+    baseCount: savedCount,
+    baseTotal: Number.isInteger(savedTotal) ? savedTotal : baseTotal,
+    progress: target,
+    payload: { expectedVersion: productionVersion(current), patch: { printed_count: target }, idempotencyKey: newIdempotencyKey('print') }
+  };
+}
+
+async function sendPrintProgress(orderKey, request, replay = false) {
+  const submit = async () => {
+    const result = await requestPrintProgress(signal =>
+      window.api.updateProductionMetadata(orderKey, request.payload, { signal }));
+    if (!validPrintProgress(result?.production)) throw new Error('The response did not confirm the saved print count.');
+    return result;
+  };
+  try {
+    return await submit();
+  } catch (error) {
+    if (!progressOutcomeUnknown(error)) {
+      if (replay) throw progressUnconfirmed(request, error);
+      throw progressAuthFailed(error) ? progressAuthError() : error;
+    }
+    try {
+      return await submit();
+    } catch (retryError) {
+      // A later conflict cannot tell us whether the earlier request committed.
+      throw progressUnconfirmed(request, retryError);
+    }
+  }
+}
+
+async function performCandidatePrintProgress(reference, input) {
+  const { provider, orderKey } = reference;
+  const chainKey = JSON.stringify([provider, orderKey]);
+  const fetchProduction = async () => {
+    try {
+      const result = await requestPrintProgress(signal => window.api.getProductionMetadata(orderKey, { signal }));
+      return result?.production;
+    } catch (error) {
+      throw progressAuthFailed(error) ? progressAuthError() : error;
+    }
+  };
+  if (!isShopifyCandidateView()) throw new Error('The order source changed. Review the order before saving.');
+  if (input.retryRequest) {
+    if (input.retryRequest.chainKey !== chainKey) throw new Error('The pending save belongs to a different order.');
+    const result = await sendPrintProgress(orderKey, input.retryRequest, true);
+    return { ...result, production: publishCandidateProgress(chainKey, result.production) };
+  }
+
+  const order = candidateOrdersByIdentity.get(chainKey);
+  let current = order?.canonical.production || detachedPrintReceipts.get(chainKey);
+  if (order?._historyReadOnly || order?._capabilities?.productionWrite === false) throw progressReadOnly(current);
+  if (!validPrintProgress(current) || productionVersion(current) < order?._version
+      || (current.printedCount !== input.baseCount && !Number.isInteger(current.garmentCount))) {
+    current = await fetchProduction();
+  }
+  const request = makePrintProgressRequest(chainKey, input, current);
+  let result;
+  try {
+    result = await sendPrintProgress(orderKey, request);
+  } catch (error) {
+    if (error?.code !== 'VERSION_CONFLICT' || error.status !== 409) throw error;
+    current = error.details?.current || await fetchProduction();
+    if (validPrintProgress(current)) current = publishCandidateProgress(chainKey, current);
+    const rebased = makePrintProgressRequest(chainKey, request, current, true);
+    try {
+      result = await sendPrintProgress(orderKey, rebased);
+    } catch (retryError) {
+      if (retryError?.code !== 'VERSION_CONFLICT' || retryError.status !== 409) throw retryError;
+      let latest = retryError.details?.current || await fetchProduction();
+      if (validPrintProgress(latest)) latest = publishCandidateProgress(chainKey, latest);
+      throw progressConflict(latest);
+    }
+  }
+  return { ...result, production: publishCandidateProgress(chainKey, result.production) };
+}
+
 window.api.updateProgress = async (a, b) => {
   const payload = (a && typeof a === "object") ? a : { name: a, progress: b };
   const reference = payload.provider && payload.orderKey ? { provider: payload.provider, orderKey: payload.orderKey } : payload.name;
   if (!isShopifyCandidateView() && reference && typeof reference === 'object') throw new Error('The order source changed. Review the order before saving.');
   if (isShopifyCandidateView()) {
+    if (payload.mode === 'increment' || payload.mode === 'absolute' || payload.retryRequest) {
+      const order = typeof reference === 'object' ? reference : candidateByName(reference);
+      const provider = order.provider || order._provider;
+      const orderKey = order.orderKey || order._orderKey || order._gid;
+      if (!['shopify', 'etsy'].includes(provider) || !orderKey) {
+        throw new Error('The order identity is missing. Reopen the order before saving.');
+      }
+      const descriptor = { provider, orderKey: String(orderKey) };
+      return queueCandidateMutation(JSON.stringify([provider, descriptor.orderKey]),
+        () => performCandidatePrintProgress(descriptor, payload), false);
+    }
     const metadataPatch = { printed_count: Number(payload.progress || 0) };
     if (payload.stage === "print" || payload.stage === "completed") metadataPatch.stage = payload.stage;
-    return updateCandidateOrder(reference, metadataPatch);
+    return updateCandidateOrder(reference, metadataPatch, { trackSave: false });
   }
   return apiFetch("/order-manager/v1/legacy/queue/mutate", {
     method: "POST",
@@ -1452,8 +1699,8 @@ window.api.printBatches = async (method = 'GET', payload = {}) => {
     ...(method === 'GET' ? {} : { body: JSON.stringify(payload) }) });
   return result;
 };
-window.api.receiveFullBlanksBatch = (id, expectedUpdatedAt) => apiFetch('/order-manager/blanks-batches', {
-  method: 'PATCH', body: JSON.stringify({ id, action: 'receive-all', confirmComplete: true, expectedUpdatedAt })
+window.api.receiveFullBlanksBatch = (id, expectedUpdatedAt, moveReadyToPrint = false) => apiFetch('/order-manager/blanks-batches', {
+  method: 'PATCH', body: JSON.stringify({ id, action: 'receive-all', confirmComplete: true, expectedUpdatedAt, moveReadyToPrint })
 });
 window.api.createBlanksBatch = async (payload = {}) => {
   return apiFetch("/order-manager/blanks-batches", {
@@ -1470,6 +1717,13 @@ window.api.getBlanksBatch = async (id) => {
   if (!id) throw new Error("Batch ID is required");
   const query = buildQuery({ id });
   return apiFetch(`/order-manager/blanks-batches${query}`, { method: "GET" });
+};
+
+window.api.lookupSupplierOrder = async orderNumber => {
+  if (!isShopifyCandidateView()) throw new Error('Open the Shopify board to look up S&S orders.');
+  return apiFetch("/order-manager/blanks-batches/lookup", {
+    method: "POST", body: JSON.stringify({ orderNumber })
+  });
 };
 
 window.api.refreshBlanksBatchSupplierStatus = async (id) => {
@@ -1724,11 +1978,17 @@ window.api.updateManualChecklistItems = async (updates) => {
 };
 
 function filenameFromDisposition(disposition = "", fallback = "order-asset") {
-  const match = /filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/i.exec(disposition);
-  if (match && match[1]) {
-    return match[1].replace(/['"]/g, "") || fallback;
+  const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;\r\n]+)/i.exec(disposition);
+  if (encoded) {
+    try {
+      const filename = decodeURIComponent(encoded[1].trim());
+      if (filename) return filename;
+    } catch (_) {
+      // Use the ASCII header or saved filename if the encoded value is invalid.
+    }
   }
-  return fallback;
+  const match = /(?:^|;)\s*filename\s*=\s*(?:(["'])(.*?)\1|([^;\r\n]*))/i.exec(disposition);
+  return (match?.[2] ?? match?.[3]?.trim()) || fallback;
 }
 
 function triggerBlobDownload(blob, filename) {

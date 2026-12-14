@@ -23,6 +23,42 @@ const BUCKET_EVENTS = ['designer.session_started', 'designer.add_to_cart.failure
 const MAX_SUMMARY_ROWS = EVENTS.length * 4 * 8 * 3 * 3;
 const MAX_BUCKET_ROWS = 12000;
 const REASONS = new Set(['timeout', 'network', 'export', 'preview', 'validation', 'inventory', 'pricing', 'unknown']);
+const TEMPLATE_EVENT = 'designer.customer_template.interaction';
+// First production shopper telemetry release. Keep this cutoff for historical reports.
+const DEFAULT_TEMPLATE_USAGE_FROM = "2026-12-08T20:59:31.543Z";
+const TEMPLATE_OPERATIONS = ['browse_open', 'collection_select', 'shortcut_select', 'search_results', 'search_no_results',
+  'preview_play', 'side_select', 'use_click', 'apply_success', 'apply_failure', 'personalized', 'personalize_option'];
+const PERSONALIZATION_CONTROLS = ['wording', 'name', 'year', 'location', 'photo', 'graphic', 'design_color'];
+// Mirror Designer's customer template telemetry allowlist.
+const TEMPLATE_CONTROLS = new Map([
+  ['collection_select', ['all', 'reunions', 'birthdays', 'school', 'sports', 'work', 'fundraisers', 'church', 'trips', 'christmas', 'new-years']],
+  ['shortcut_select', PERSONALIZATION_CONTROLS],
+  ['side_select', ['front', 'back']],
+  ['personalize_option', PERSONALIZATION_CONTROLS],
+]);
+const TEMPLATE_RANK_FIELDS = new Map([['use_click', 'useClicks'], ['apply_success', 'applied'], ['personalized', 'personalized']]);
+// Public catalog IDs only. Retain withdrawn entries for historical reports.
+const TEMPLATE_TITLES = new Map([
+  ['a893da68-2179-4afa-bd1a-e4a0fde4fc1f', 'Ribbon Tree Family Christmas'],
+  ['56df3239-2f21-4250-9eb2-79d990fba3a6', 'Christmas Chest Characters'],
+  ['edc7b4d9-e0a2-4857-af23-64536dd1d640', 'Santa’s Favorite'],
+  ['5ad7ade8-10a9-418e-b4a5-dcd73ad1e185', 'Family Christmas — Evergreen Crest'],
+  ['d8866be2-66ec-4c25-b0af-91d72942adc8', 'Christmas Family Crest'],
+  ['653ad82c-1ea7-485f-9faf-dd3d928139df', 'Registered Nurse'],
+  ['5bf84bde-1e7d-4a34-a73e-0abeddfbe714', 'Last Frame of 2026'],
+  ['0872d959-d89c-43ee-b9d3-1bde15181bed', 'New Year Crew — The Midnight Toast'],
+  ['cdfb0395-66a2-4c70-8612-89c6f5ee52d5', 'New Year in Numbers'],
+  ['37f929cb-0981-446e-b1e4-7a570f21639a', 'Torn Notebook Note'],
+  ['f4530974-1da6-452c-9d5f-dd7793806600', 'Birthday Candle Name'],
+  ['55598f93-30e0-4ef8-9790-353b1f5ac5a0', 'First Christmas'],
+  ['9c0b339f-6967-4f1b-93e2-0e3102031d4e', 'It’s Fun to Be One'],
+  ['a983a487-9ee6-46e0-be51-15ffb0383588', 'Christmas at the Door'],
+  ['d51ade5a-3cf1-4959-8988-96faa890092a', 'Birthday Parade'],
+  ['d6c0d839-ea92-4b75-aaa0-c191726bad97', 'Birthday Party Ticket'],
+  ['642aeaf6-2a2c-4e9a-b194-77749f3b803c', 'Birthday Bash Piñata'],
+]);
+const MAX_TEMPLATE_ROWS = TEMPLATE_OPERATIONS.length + TEMPLATE_RANK_FIELDS.size * TEMPLATE_TITLES.size
+  + [...TEMPLATE_CONTROLS.values()].reduce((total, controls) => total + controls.length, 0);
 
 function response(body, status = 200) {
   return Response.json(body, { status, headers: { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } });
@@ -89,6 +125,26 @@ function queries(period, frontendFrom = null) {
       GROUP BY bucket,eventName ORDER BY bucket ASC LIMIT ${MAX_BUCKET_ROWS} FORMAT JSON`,
   ];
 }
+function templateTrackingStart(value) {
+  if (value == null) return null;
+  try { return Math.ceil(iso(value, 'Template tracking start') / 1000) * 1000; }
+  catch { return null; }
+}
+function choices(values) { return [...values].map(value => `'${value}'`).join(','); }
+function templateQuery(period, cutoff) {
+  const rankOperations = choices(TEMPLATE_RANK_FIELDS.keys());
+  const templateIds = choices(TEMPLATE_TITLES.keys());
+  const allowedControls = [...TEMPLATE_CONTROLS].map(([operation, controls]) =>
+    `(blob14 = '${operation}' AND blob7 IN (${choices(controls)}))`).join(' OR ');
+  // Only public catalog IDs and fixed operation and control names can leave Analytics Engine.
+  return `SELECT blob14 AS templateOperation,
+    if(blob14 IN (${rankOperations}) AND blob17 IN (${templateIds}), blob17, '') AS publicTemplateId,
+    if(${allowedControls}, blob7, '') AS templateControl,
+    SUM(_sample_interval) AS events, COUNT() AS retainedRows, MAX(_sample_interval) AS maxInterval
+    FROM ${DATASET} WHERE ${filter(period)} AND toUInt32(timestamp) >= ${cutoff / 1000}
+    AND blob1 = '${TEMPLATE_EVENT}' AND blob12 IN ('desktop','mobile') AND blob14 IN (${choices(TEMPLATE_OPERATIONS)})
+    GROUP BY templateOperation,publicTemplateId,templateControl LIMIT ${MAX_TEMPLATE_ROWS + 1} FORMAT JSON`;
+}
 function number(value, minimum = 0) {
   if (!(typeof value === 'number' || typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value))) throw new Error('Invalid report number');
   const result = Number(value);
@@ -96,6 +152,44 @@ function number(value, minimum = 0) {
   return result;
 }
 function add(first, second) { return number(first + second); }
+function assembleTemplates(rows, metadata) {
+  const operations = Object.fromEntries(TEMPLATE_OPERATIONS.map(operation => [operation, 0]));
+  const controls = Object.fromEntries([...TEMPLATE_CONTROLS.keys()].map(operation => [operation, {}]));
+  const top = new Map(), seen = new Set();
+  for (const { templateOperation, publicTemplateId, templateControl, events, retainedRows, maxInterval } of rows) {
+    const field = TEMPLATE_RANK_FIELDS.get(templateOperation);
+    if (!TEMPLATE_OPERATIONS.includes(templateOperation) || publicTemplateId !== '' && (!field || !TEMPLATE_TITLES.has(publicTemplateId))) {
+      throw new Error('Invalid template report category');
+    }
+    if (templateControl !== '' && !TEMPLATE_CONTROLS.get(templateOperation)?.includes(templateControl)) {
+      throw new Error('Invalid template report control');
+    }
+    const key = `${templateOperation}/${publicTemplateId}/${templateControl}`;
+    if (seen.has(key)) throw new Error('Duplicate template report row');
+    seen.add(key);
+    const count = number(events, 1), retained = number(retainedRows, 1), interval = number(maxInterval, 1);
+    if (count < retained || count > retained * interval) throw new Error('Invalid template report sampling');
+    operations[templateOperation] = add(operations[templateOperation], count);
+    if (templateControl) controls[templateOperation][templateControl] = count;
+    if (publicTemplateId) {
+      if (!top.has(publicTemplateId)) {
+        top.set(publicTemplateId, { id: publicTemplateId, name: TEMPLATE_TITLES.get(publicTemplateId), useClicks: 0, applied: 0, personalized: 0 });
+      }
+      top.get(publicTemplateId)[field] = count;
+    }
+  }
+  const topTemplates = [...top.values()].sort((a, b) => b.applied - a.applied || b.useClicks - a.useClicks
+    || b.personalized - a.personalized || a.name.localeCompare(b.name)).slice(0, 5);
+  return { ...metadata, status: 'ready', operations, controls, topTemplates };
+}
+async function loadTemplates(period, cutoff, now, run) {
+  const from = cutoff === null ? null : new Date(cutoff).toISOString();
+  const empty = { from, coverage: null, operations: null, controls: null, topTemplates: [] };
+  if (cutoff === null || cutoff >= period.end || cutoff > now) return { ...empty, status: 'not-tracked' };
+  const metadata = { from, coverage: cutoff > period.start ? 'partial' : 'complete' };
+  try { return assembleTemplates(await run(templateQuery(period, cutoff), MAX_TEMPLATE_ROWS), metadata); }
+  catch { return { ...empty, ...metadata, status: 'unavailable' }; }
+}
 function receivedAt(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z?$/.test(value)) throw new Error('Invalid report date');
   const normalized = value.replace(' ', 'T').replace(/Z?$/, 'Z');
@@ -188,11 +282,12 @@ export function createStudioUsageHandler({ fetcher = globalThis.fetch, now = Dat
     catch (error) { return response({ error: error.status === 400 ? error.message : 'Invalid report dates.' }, 400); }
     const token = env.STUDIO_ANALYTICS_TOKEN, account = env.STUDIO_ANALYTICS_ACCOUNT_ID || DEFAULT_ACCOUNT;
     if (typeof token !== 'string' || !token.trim() || !/^[a-f0-9]{32}$/.test(account)) return response({ error: 'Studio usage is temporarily unavailable.' }, 503);
+    const templateCutoff = templateTrackingStart(env.STUDIO_TEMPLATE_USAGE_FROM ?? DEFAULT_TEMPLATE_USAGE_FROM);
     // Credential identity stays server-side and prevents cached results crossing credentials.
-    const key = JSON.stringify([account, token, env.PREPARED_ORDER_ADMIN_TOKEN || null, options]);
+    const key = JSON.stringify([account, token, env.PREPARED_ORDER_ADMIN_TOKEN || null, templateCutoff, options]);
     const cached = cache.get(key);
     if (cached && cached.expires > now()) return response(cached.value);
-    async function run(sql) {
+    async function run(sql, maxRows = sql.includes('AS bucket') ? MAX_BUCKET_ROWS : MAX_SUMMARY_ROWS) {
       const controller = new AbortController();
       let timer;
       try {
@@ -205,7 +300,6 @@ export function createStudioUsageHandler({ fetcher = globalThis.fetch, now = Dat
           // Provider preaggregation metadata counts inputs, not missing aggregate rows.
           // Every grouping dimension is bounded categorical; quarter-hour/event rows
           // are bounded independently across the maximum 31-day + DST range.
-          const maxRows = sql.includes('AS bucket') ? MAX_BUCKET_ROWS : MAX_SUMMARY_ROWS;
           if (!data || !Array.isArray(data.data) || data.data.length > maxRows
             || data.rows !== undefined && number(data.rows) !== data.data.length) throw new Error('Incomplete report');
           return data.data;
@@ -214,20 +308,22 @@ export function createStudioUsageHandler({ fetcher = globalThis.fetch, now = Dat
       } finally { clearTimeout(timer); }
     }
     try {
-      const generatedAt = new Date(now()).toISOString();
+      const generatedTime = now(), generatedAt = new Date(generatedTime).toISOString();
       const periods = [options.period, ...(options.comparison ? [options.comparison] : [])];
       const reports = await Promise.all(periods.map(async period => {
         // Coverage must be validated before querying newly introduced events.
         // Ledger failure still leaves all legacy telemetry available.
+        const templateReport = loadTemplates(period, templateCutoff, generatedTime, run);
         const outcomeReport = await loadOutcomeReport(env, period, fetcher, timeoutMs);
         const frontendFrom = outcomeReport.status === 'ready' ? outcomeReport.coverage.frontendFrom : null;
-        const [summary, hourly] = await Promise.all(queries(period, frontendFrom).map(run));
-        return assemble(period, summary, hourly, generatedAt, outcomeReport);
+        const [summary, hourly] = await Promise.all(queries(period, frontendFrom).map(sql => run(sql)));
+        return { ...assemble(period, summary, hourly, generatedAt, outcomeReport), templates: await templateReport };
       }));
       const value = { ...reports[0], ...(reports[1] ? { comparison: reports[1] } : {}) };
       for (const [entryKey, entry] of cache) if (entry.expires <= now()) cache.delete(entryKey);
       if (cache.size >= 50) cache.delete(cache.keys().next().value);
-      cache.set(key, { expires: now() + (reports.every(report => report.outcomeReport.status === 'ready') ? 60000 : 5000), value });
+      const ready = reports.every(report => report.outcomeReport.status === 'ready' && report.templates.status !== 'unavailable');
+      cache.set(key, { expires: now() + (ready ? 60000 : 5000), value });
       return response(value);
     } catch { return response({ error: 'Studio usage could not load. Try again shortly.' }, 503); }
   };

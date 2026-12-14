@@ -218,9 +218,9 @@ Shopify archive, cancellation, and fulfillment are source-driven rather than ope
 
 The production panel’s **Printable pieces** editor saves per-line-item `printEligibility` overrides (Automatic, Include, Exclude). Defaults follow supplier-SKU garment detection; overrides do not affect supplier purchasing or commerce quantities. The Worker validates current line IDs and computes the cap from current quantities, including paginated lines. Selecting eligibility never marks pieces printed. Excluding already-counted pieces requires reducing progress first.
 
-The Shopify/provider production header shows **garments left** across all To Print orders, independently of the selected production tab. `renderer.js → syncProductionWorkloadUi` uses `OrderBoardModel.productionWorkload` to sum full printable quantities; progress increments do not reduce this planning total. Completing or moving an order out of To Print removes its full quantity. Bundled members, explicitly included customer-supplied garments and orders waiting on supplies contribute; completed or fulfilled orders do not. Printable eligibility remains separate from supplier-purchasing and transfer-print quantities. Initial loading, load errors or explicitly incomplete line data show an unavailable total rather than zero.
+The Shopify/provider production header shows **garments left** across all To Print orders, independently of the selected production tab. `renderer.js → syncProductionWorkloadUi` sums each order’s printable pieces remaining. The total follows pending print progress and restores the confirmed count if the save fails. An order leaving To Print removes its remaining pieces. Bundled members, explicitly included customer-supplied garments and orders waiting on supplies contribute; completed or fulfilled orders do not. Printable eligibility remains separate from supplier-purchasing and transfer-print quantities. Initial loading, load errors or explicitly incomplete line data show an unavailable total rather than zero.
 
-Clicking the total opens `production-workload.js`'s garment-type popover. It reads `getOrderManagerProductionWorkload()` and listens for workload and board updates. Categories reuse `OrderGarmentSummary.garmentType`; sizes/colors and pocket tees combine under their garment type, while unknown eligible items remain Other / unclassified. Rows always sum to the header total. Selecting a type filters whole production cards locally; **Show all** restores the queue, while the header continues to show the whole queue's quantity. Native top-layer placement has a fixed-position fallback; both support keyboard dismissal/focus recovery, viewport containment, reduced motion and interruption of the 180ms open/110ms close transitions.
+Clicking the total opens `production-workload.js`'s garment-type popover. It reads `getOrderManagerProductionWorkload()` and listens for workload and board updates. Categories reuse `OrderGarmentSummary.garmentType`; sizes/colors and pocket tees combine under their garment type, while unknown eligible items remain Other / unclassified. Rows show full quantities by garment type. Print progress is recorded at order level, while the header shows the overall remaining count. Selecting a type filters whole production cards locally; **Show all** restores the queue, while the header continues to show the whole queue's quantity. Native top-layer placement has a fixed-position fallback; both support keyboard dismissal/focus recovery, viewport containment, reduced motion and interruption of the 180ms open/110ms close transitions.
 
 **Plan production** opens the optional `production-planner.js` workbench. `production-planner-model.js` groups the same full printable quantities by garment type, style/color, size, or recorded print-placement combination. Receiving accounting supplies ready/pending/unknown blanks quantities; explicit readiness is a fallback, and print readiness stays separate. Unknown placement and material facts remain visible. Browsing uses cached board data; opening may hydrate existing receiving accounting.
 
@@ -231,6 +231,15 @@ Clicking the total opens `production-workload.js`'s garment-type popover. It rea
 Saving the nonzero printable piece total as `printedCount` from a `print` order sends `printed_count` and `stage: completed` in one versioned production patch. Lowering a completed order below its printable piece total sends `stage: print` in the same patch. The selected Ready to Print tab remains stable; count badges and an accessible status notice communicate the move.
 
 Legacy status values remain compatibility data for the Legacy Redis view only.
+
+### Order Source Filtering
+
+The board's **Filter & sort** menu includes **Source** with All sources, PrintMO,
+and Etsy. This setting narrows every board column and its order counts. Pipeline
+triage and production delivery filters still apply within their own columns.
+The existing List and mobile Source controls share the selection for the current
+visit. Using a reset or clear control in those filter surfaces restores All
+sources. Mobile commits the choice on Apply.
 
 ### Delivery Filtering
 
@@ -258,8 +267,8 @@ the filtered grid correctly.
 
 List Filters includes the same Delivery choices. On mobile, Print exposes a
 direct Delivery select, including Printed; the general Filters sheet includes it
-for every work area. Mobile query/filter state stays independent per work area,
-and counts reflect the selected filters. No saved order, purchase, production
+for every work area. Mobile search and other filters stay independent per work
+area, while Source is shared. Counts reflect the selected filters. No saved order, purchase, production
 stage, fulfillment or delivery method is changed by browsing.
 
 ## Card and Detail Interactions
@@ -279,9 +288,12 @@ Implementation status: target-date editing and dashboard presentation are deploy
 The compact Rush/date presentation was verified in release `1791818752348`
 (Pages `c124dd33`) on 2026-10-12; that presentation update required no Worker change.
 
-The Overview **Target date** section lets an active production-board operator set,
-edit, cancel an edit, or clear an internal finish-by day with a native date picker.
-The day ends in `America/Chicago`; no time-of-day or customer promise is inferred.
+The Overview **Finish by** section shows a Sunday–Saturday week. The arrows
+move seven days without changing the selection. Select a day or open the month
+heading to pick a date directly. The order board preview shows the proposed
+label. **Save date** applies the selection, **Cancel** restores the saved date,
+and **Clear date** removes a saved deadline. Browsing and choosing never write.
+The day ends in `America/Chicago`. The date is an internal deadline with no customer promise.
 No date is assigned by default. History displays the saved date without editing.
 
 Draft detail offers the same optional finish-by day before purchase, saved with

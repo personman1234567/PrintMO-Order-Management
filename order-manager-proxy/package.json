@@ -4,11 +4,14 @@
   "private": true,
   "scripts": {
     "build": "shopify app build",
-    "test": "node scripts/verify-task2.mjs && node --test draft-orders.test.mjs garment-costs.test.mjs production-run.test.mjs material-batches.test.mjs supplier-submission.test.mjs"
+    "test": "node scripts/verify-task2.mjs && node --test draft-orders.test.mjs order-agent-draft-policy.test.mjs order-agent-paid-mockup.test.mjs order-agent-reads.test.mjs garment-costs.test.mjs production-run.test.mjs material-batches.test.mjs supplier-submission.test.mjs"
   },
   "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@preact/signals": "^2.10.0",
     "@shopify/ui-extensions": "^2026.7.0",
-    "preact": "^10.29.7"
+    "preact": "^10.29.7",
+    "zod": "4.1.13"
   }
 }

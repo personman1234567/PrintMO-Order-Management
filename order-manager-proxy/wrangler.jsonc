@@ -19,7 +19,8 @@
     "ETSY_WEBHOOK_RECONCILIATION_ENABLED": "1"
   },
   "services": [
-    { "binding": "PREPARED_ORDER_SERVICE", "service": "designer-preview-upload" }
+    { "binding": "PREPARED_ORDER_SERVICE", "service": "designer-preview-upload" },
+    { "binding": "BROWSE_MENU", "service": "designer-template-pilot", "entrypoint": "BrowseMenu" }
   ],
   "durable_objects": {
     "bindings": [
@@ -55,5 +56,8 @@
       "binding": "R2_BUCKET",
       "bucket_name": "printmo-artwork-private"
     }
+  ],
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV", "id": "0d934c65ee7042b28b15edc8cb2fd314" }
   ]
 }

@@ -80,6 +80,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   <link rel="stylesheet" href="./accessibility-hardening.css" />
   <link rel="stylesheet" href="./draft-orders.css" />
   <link rel="stylesheet" href="./prepared-orders.css" />
+  <link rel="stylesheet" href="./browse-templates.css" />
   <link rel="stylesheet" href="./shopify-preview.css" />
   <link rel="stylesheet" href="./order-detail-split.css" />
   <link rel="stylesheet" href="./shelf-allocation.css" />
@@ -109,6 +110,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
       <button class="app-nav-tab" type="button" data-view="drafts" aria-pressed="false">Draft Orders</button>
       <button class="app-nav-tab" type="button" data-view="prepared" aria-pressed="false">Prepared Orders</button>
       <button class="app-nav-tab" type="button" data-view="storefronts" aria-pressed="false" hidden>Storefronts</button>
+      <button class="app-nav-tab" type="button" data-view="browseTemplates" aria-pressed="false" hidden>Browse Templates</button>
       <button class="app-nav-tab" type="button" data-view="reports" aria-pressed="false" hidden>Storefront Reports</button>
       <button class="app-nav-tab" type="button" data-view="inventory" aria-pressed="false">Inventory</button>
       <button class="app-nav-tab" type="button" data-view="previous" aria-pressed="false">Previous Orders</button>
@@ -229,6 +231,10 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <header class="storefront-setup-heading"><h2>Storefronts</h2></header>
     <div id="storefront-setup-root"></div>
   </section>
+  <section id="browse-templates-view" class="app-view" aria-hidden="true" aria-label="Browse Templates">
+    <header class="browse-templates-heading"><h2>Browse Templates</h2></header>
+    <div id="browse-templates-root"></div>
+  </section>
   <section id="storefront-reports-view" class="app-view" aria-hidden="true" aria-label="Storefront Reports">
     <header class="storefront-reports-heading"><h2>Storefront Reports</h2></header>
     <div id="storefront-reports-root"></div>
@@ -341,6 +347,13 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
             Ready <span data-dashboard-filter-count="ready">0</span>
           </button>
         </div>
+        <label class="dashboard-sort-control" id="dashboard-source-control" hidden>
+          <span class="dashboard-source-heading">
+            <span id="dashboard-source-label">Source</span>
+            <span id="dashboard-source-scope">All board columns</span>
+          </span>
+          <select id="dashboard-source-select" aria-labelledby="dashboard-source-label" aria-describedby="dashboard-source-scope"></select>
+        </label>
         <label class="dashboard-sort-control">
           <span>Sort</span>
           <select id="dashboard-sort-select" aria-label="Sort pipeline orders">
@@ -664,7 +677,9 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
                         <button id="progress-plus1" class="btn-primary-action" type="button">+1 Print</button>
                         <button id="progress-custom" class="btn-secondary-action" type="button">Custom amount</button>
                       </div>
+                      <span id="progress-readiness-note" class="detail-save-status" hidden>Prints aren’t marked In hand.</span>
                       <span id="progress-save-status" class="detail-save-status" role="status" aria-live="polite"></span>
+                      <button id="progress-retry" class="btn-secondary-action hidden" type="button">Retry</button>
                     </div>
                   </div>
                 </section>
@@ -689,6 +704,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 
               <div id="detail-tab-panels">
                 <section id="tab-overview" class="detail-tab-panel active detail-overview" role="tabpanel" aria-labelledby="detail-tab-overview" aria-hidden="false">
+                  <section id="overview-shipments" aria-label="Incoming garments" hidden></section>
                   <section class="overview-command" aria-labelledby="overview-command-title">
                     <div class="overview-command-copy">
                       <span id="overview-stage-label" class="overview-stage-label">Received</span>
@@ -700,20 +716,39 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 
                   <section id="target-date-section" class="target-date-section" aria-labelledby="target-date-title" hidden>
                     <div class="target-date-summary">
-                      <div>
-                        <h3 id="target-date-title">Target date</h3>
-                        <p id="target-date-value">No target date</p>
-                      </div>
-                      <button id="target-date-edit" class="overview-text-action" type="button">Set date</button>
+                      <h3 id="target-date-title">Finish by</h3>
+                      <span title="Internal deadline at the end of the selected day (Central time)">Shop only</span>
                     </div>
+                    <p id="target-date-value" hidden></p>
                     <form id="target-date-form" hidden>
-                      <label for="target-date-input">Finish by</label>
-                      <p id="target-date-hint">Internal shop target, by the end of this day (Central time).</p>
-                      <input id="target-date-input" type="date" required min="0001-01-01" max="9999-12-31" aria-describedby="target-date-hint target-date-status">
-                      <div class="target-date-actions">
-                        <button id="target-date-save" class="overview-primary-action" type="submit">Save</button>
-                        <button id="target-date-clear" class="overview-text-action" type="button">Clear date</button>
-                        <button id="target-date-cancel" class="overview-text-action" type="button">Cancel</button>
+                      <p id="target-date-hint">Choose the day this order should be ready for pickup or shipping.</p>
+                      <div class="target-date-nav">
+                        <button id="target-date-edit" type="button" title="Pick any date">
+                          <span id="target-date-month"></span>
+                          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m6 8 4 4 4-4"/></svg>
+                        </button>
+                        <input id="target-date-input" type="date" required min="0001-01-01" max="9999-12-31" aria-label="Finish by (Central time)" aria-describedby="target-date-hint target-date-status" hidden>
+                        <div class="target-date-actions">
+                          <button id="target-date-prev" class="overview-text-action" type="button" aria-label="Previous week" title="Previous week">
+                            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m12 6-4 4 4 4"/></svg>
+                          </button>
+                          <button id="target-date-next" class="overview-text-action" type="button" aria-label="Next week" title="Next week">
+                            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m8 6 4 4-4 4"/></svg>
+                          </button>
+                        </div>
+                      </div>
+                      <div id="target-date-week" role="group" aria-label="Finish by day"></div>
+                      <div class="target-date-footer">
+                        <div class="target-date-board" aria-live="polite" aria-atomic="true">
+                          <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="2" width="16" height="16" rx="2"/><path d="M6 6v7m4-7v4m4-4v6"/></svg>
+                          Order board preview
+                          <strong id="target-date-preview"></strong>
+                        </div>
+                        <div class="target-date-actions">
+                          <button id="target-date-clear" type="button" hidden>Clear date</button>
+                          <button id="target-date-cancel" class="overview-text-action" type="button" hidden>Cancel</button>
+                          <button id="target-date-save" class="overview-primary-action" type="submit" disabled>Save date</button>
+                        </div>
                       </div>
                     </form>
                     <p id="target-date-status" role="status" aria-live="polite"></p>
@@ -1285,6 +1320,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   <script src="./order-load-state.js"></script>
   <script src="./web-shim.js"></script>
   <script src="./workspace-navigation.js"></script>
+  <script type="module" src="./browse-templates.mjs"></script>
   <script src="./prepared-orders.js"></script>
   <script src="./storefront-reports.js"></script>
   <script src="./storefront-setup.js"></script>

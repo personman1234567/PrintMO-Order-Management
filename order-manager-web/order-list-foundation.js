@@ -3,7 +3,7 @@
 (() => {
   const model = window.OrderBoardModel;
   if (!model) return;
-  const state = model.createViewState();
+  const state = model.createViewState(model.sourceFilter);
   let storage;
   try { storage = window.localStorage; } catch { /* Optional device preferences. */ }
   const preferences = model.readPreferences(storage);
@@ -211,14 +211,14 @@
     selected = reconciled.selected;
     if (reconciled.removed.length) elements.selectionNotice.textContent = `${reconciled.removed.length} selected ${reconciled.removed.length === 1 ? 'order left' : 'orders left'} this view and were deselected.`;
     renderSelection();
-    elements.count.textContent = `${latest.total} active`;
+    elements.count.textContent = `${result.sourceTotal} active`;
     updateStages(result); updatePaymentOptions();
     elements.search.value = state.get().query; elements.sort.value = state.get().sort;
     elements.filters.querySelectorAll('select').forEach(select => { select.value = state.get().filters[select.dataset.listFilter]; });
     elements.clear.hidden = !activeFilters();
     const extra = latest.identityErrors ? ' · Some orders could not be shown; refresh or use Board.' : '';
     const loadState = document.body.dataset.boardLoadState;
-    elements.notice.textContent = `${result.shown} of ${latest.total} shown${extra}${loadState === 'error' && latest.total ? ' · Refresh failed; showing cached orders.' : ''}`;
+    elements.notice.textContent = `${result.shown} of ${result.sourceTotal} shown${extra}${loadState === 'error' && latest.total ? ' · Refresh failed; showing cached orders.' : ''}`;
     const empty = !result.shown;
     elements.empty.hidden = !empty;
     elements.empty.textContent = document.body.dataset.orderQueueState === 'incomplete' ? 'Some orders could not load. Refresh to try again.' : loadState === 'partial' ? 'More orders are still loading…' : latest.total ? 'No matching orders. Clear filters to see all active orders.'
@@ -345,7 +345,7 @@
     title.textContent = retry ? 'Retry remaining steps' : actionChoices.find(([value]) => value === elements.action.value)[1];
     description.textContent = retry ? 'Continue only the unsaved steps. Saved receiving records and stage moves will be kept.'
       : reviewed.action === 'supplier' ? 'Send these orders through the existing S&S cart workflow. Review the supplier result before any retry.'
-      : reviewed.action === 'ordered' ? 'Record the S&S order number and create a receiving record for these orders. This does not place a supplier order.'
+      : reviewed.action === 'ordered' ? 'Create a receiving record for these orders. Add the S&S order number for delivery updates.'
       : reviewed.action === 'move' && reviewed.args.destination === 'blanks_cart' ? 'Move only the listed orders to In S&S Cart after completing the S&S cancel/add-back step. This updates the board without sending another S&S request.'
       : reviewed.action === 'unbundle' ? 'Remove only these selected members. Other orders in each bundle will stay bundled.'
       : 'Apply this change only to the orders listed below. Material readiness does not establish artwork approval or production release.';
@@ -353,17 +353,34 @@
     dialog.querySelector('[data-review-orders]').replaceChildren(...jobs.map(job => text('li', retry ? job.number : `${job.name}${job.bundle ? ` · Bundle: ${job.bundle}` : ''}`)));
     const field = dialog.querySelector('[data-review-field]'), input = field.querySelector('input');
     field.hidden = retry || !['ordered', 'bundle'].includes(reviewed.action);
-    field.querySelector('span').textContent = !retry && reviewed.action === 'ordered' ? 'S&S order number' : 'Bundle label';
-    input.value = ''; input.required = !field.hidden; input.disabled = field.hidden;
+    field.querySelector('span').textContent = !retry && reviewed.action === 'ordered' ? 'S&S order number (optional)' : 'Bundle label';
+    input.value = ''; input.required = !field.hidden && reviewed.action === 'bundle'; input.disabled = field.hidden;
     const errorNode = dialog.querySelector('[data-review-error]'); errorNode.textContent = '';
     dialog.showModal();
+    if (!retry && reviewed.action === 'ordered' && window.api?.getLatestBatchResult) {
+      const orders = jobs.map(job => cachedOrders().find(order => model.orderKey(order) === job.key));
+      if (orders.length && orders.every(order => order?.blanksPo?.length)) {
+        const cancelled = new AbortController();
+        dialog.addEventListener('close', () => cancelled.abort(), { once: true });
+        input.addEventListener('input', () => cancelled.abort(), { once: true, signal: cancelled.signal });
+        window.api.getLatestBatchResult().then(report => {
+          if (!cancelled.signal.aborted && dialog.open && !input.value)
+            input.value = window.ReceivingReviewModel?.confirmedPurchase?.(report, orders) || '';
+        }).catch(() => { /* Manual entry remains available. */ });
+      }
+    }
     const confirmed = await new Promise(resolve => {
       const finish = value => { form.removeEventListener('submit', onSubmit); dialog.removeEventListener('close', onClose); resolve(value); };
       const onClose = () => finish(false);
       const onSubmit = event => {
         event.preventDefault();
         if (event.submitter?.value === 'cancel') { dialog.close(); return; }
-        if (!field.hidden && !input.value.trim()) { errorNode.textContent = 'Enter a value before continuing.'; input.focus(); return; }
+        if (input.required && !input.value.trim()) { errorNode.textContent = 'Enter a value before continuing.'; input.focus(); return; }
+        if (reviewed?.action === 'ordered' && !retry && input.value.trim() && window.ReceivingReviewModel?.trackableReference) {
+          const numbers = window.ReceivingReviewModel.trackableReference(input.value);
+          if (!numbers) { errorNode.textContent = 'Enter numeric S&S order numbers separated by commas, or leave blank to link later.'; input.focus(); return; }
+          input.value = numbers;
+        }
         if (reviewed?.action === 'bundle' && cachedOrders().some(order => order.bundle === input.value.trim())) { errorNode.textContent = 'That active bundle label is already in use. Choose a new label.'; input.focus(); return; }
         dialog.removeEventListener('close', onClose); dialog.close(); finish(true);
       };
@@ -481,6 +498,7 @@
     });
     new MutationObserver(restoreWorkflowOrigin).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['class', 'aria-hidden'] });
     window.matchMedia('(min-width: 1200px)').addEventListener('change', schedule);
+    model.sourceFilter.subscribe(schedule);
     document.addEventListener('printmo:board-updated', schedule);
     document.addEventListener('printmo:blanks-accounting-updated', schedule);
     document.addEventListener('printmo:detail-closed', restoreDetailOrigin);

@@ -37,6 +37,7 @@ node "$ROOT_DIR/scripts/cache-bust-html.js" "$OUT_DIR/index.html"
 node "$ROOT_DIR/scripts/cache-bust-html.js" "$OUT_DIR/customer-order.html"
 node "$ROOT_DIR/scripts/cache-bust-html.js" "$OUT_DIR/storefront-reports-preview.html"
 node "$ROOT_DIR/scripts/build-placement-editor.js" --output "$OUT_DIR/placement-editor"
+node "$ROOT_DIR/scripts/build-placement-editor.js" --browse-preview --output "$OUT_DIR/browse-preview"
 
 if [[ "$SOURCE_RENDERER_HASH" != "$(node -e "const fs=require('fs'); const crypto=require('crypto'); process.stdout.write(crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'))" "$SRC_DIR/renderer.js")" ]]; then
   echo "Cloudflare preparation must not modify order-manager-web/renderer.js" >&2

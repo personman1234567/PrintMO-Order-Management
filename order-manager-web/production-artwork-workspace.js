@@ -24,6 +24,8 @@
   const displayName = name => name.replace(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}_/i, '');
   const write = (node, copy) => { if (node && node.textContent !== copy) node.textContent = copy; };
   let controller;
+  let draggedArtworkImage;
+  let viewerArtwork;
 
   function notice(copy, error = false) {
     const node = $('production-artwork-status');
@@ -58,9 +60,12 @@
     image.onerror = () => { image.remove(); write(status, 'Preview unavailable'); };
     image.dataset.identity = identity(file);
     if (!pending && file.assetId && window.api.getOrderArtworkUrl) {
-      window.api.getOrderArtworkUrl(file.assetId).then(url => {
-        if (image.isConnected && identity(file) === image.dataset.identity) image.src = url;
-      }).catch(() => { if (image.isConnected) image.onerror(); });
+      const refreshSource = () => window.api.getOrderArtworkUrl(file.assetId).then(url => {
+        if (image.isConnected && identity(file) === image.dataset.identity && image.src !== url) image.src = url;
+      });
+      // The signed preview URL already carries the saved name for ordinary image drags.
+      refreshSource().catch(() => { if (image.isConnected) image.onerror(); });
+      image.addEventListener('pointerenter', () => refreshSource().catch(() => {}));
     } else if (file.url) image.src = file.url;
     else image.onerror();
     return image;
@@ -75,6 +80,17 @@
     const format = /\.([a-z0-9]+)$/i.exec(nameOf(file))?.[1]?.toUpperCase() || 'File';
     return `${placement(file.placement || file.side)} · ${dimensions(file)} · ${format}`;
   }
+  function refreshViewerArtwork() {
+    const viewerImage = $('asset-viewer-img');
+    const artwork = viewerArtwork;
+    if (!viewerImage || !artwork || viewerImage.src !== artwork.url) return;
+    window.api.getOrderArtworkUrl(artwork.assetId).then(url => {
+      if (viewerArtwork !== artwork || viewerImage.src !== artwork.url || url === artwork.url) return;
+      viewerImage.src = url;
+      artwork.url = viewerImage.src;
+    }).catch(() => {});
+  }
+
   function showInspector({ focus = false } = {}) {
     const inspector = $('production-file-inspector');
     const file = state.files.find(file => identity(file) === state.selected);
@@ -89,6 +105,8 @@
     frame.onclick = () => {
       if (image.src && image.isConnected && typeof openAssetViewer === 'function') {
         openAssetViewer(image.src);
+        viewerArtwork = file.assetId && window.api.getOrderArtworkUrl ? { assetId: file.assetId, url: image.src } : null;
+        refreshViewerArtwork();
         write($('asset-viewer-caption'), nameOf(file));
       }
     };
@@ -182,7 +200,7 @@
       if (matchMedia('(max-width: 900px)').matches) heading.scrollIntoView({ block: 'start', behavior: 'instant' });
     }
   }
-  function renderFiles() {
+  function renderFiles({ focus = false } = {}) {
     const previousFocus = document.activeElement?.dataset.productionFile;
     const production = state.files.filter(file => !referenceOnly(file));
     const references = state.files.filter(referenceOnly);
@@ -205,7 +223,7 @@
       copy.append(name, el('span', `${useLabel} - ${fileMeta(file)}`));
       if (file.assignmentStatus === 'needs_review') copy.append(el('span', 'Needs reassignment', 'production-assignment-warning'));
       row.append(thumb, copy);
-      row.onclick = () => { state.selected = identity(file); renderFiles(); showInspector({ focus: true }); };
+      row.onclick = () => { state.selected = identity(file); renderFiles({ focus: true }); };
       return row;
     };
     for (const [side, suffix] of [['front', 'front'], ['back', 'back'], ['', 'extras']]) {
@@ -222,8 +240,8 @@
     $('detail-designs-placeholder').textContent = references.length ? 'No production files selected. Retained files are in References below.'
       : canEdit(state.order) ? 'No design files attached. Add a design to prepare this order.' : 'No design files attached.';
     write($('design-files-count'), `${production.length} production${references.length ? ` / ${references.length} reference` : ''}`);
-    showInspector();
-    if (previousFocus) Array.from(panel.querySelectorAll('[data-production-file]')).find(node => node.dataset.productionFile === previousFocus)?.focus({ preventScroll: true });
+    showInspector({ focus });
+    if (!focus && previousFocus) Array.from(panel.querySelectorAll('[data-production-file]')).find(node => node.dataset.productionFile === previousFocus)?.focus({ preventScroll: true });
   }
   function render(order, buckets) {
     if (!eligible(order)) {
@@ -335,6 +353,7 @@
       }
     }
   }
+  $('asset-viewer-img')?.addEventListener('pointerenter', refreshViewerArtwork);
   $('production-add-design').onclick = () => $('manual-design-file-input').click();
   $('production-references').addEventListener('toggle', () => {
     if (!$('production-references').open && state.files.some(file => referenceOnly(file) && identity(file) === state.selected)) {
@@ -353,14 +372,18 @@
     if (disclosure) disclosure.open = true;
     target.tabIndex = -1; target.scrollIntoView({ block: 'start', behavior: 'instant' }); target.focus({ preventScroll: true });
   };
+  panel.addEventListener('dragstart', event => {
+    if (event.target?.matches('img')) draggedArtworkImage = event.target;
+  });
+  panel.addEventListener('dragend', () => { draggedArtworkImage = null; });
   panel.addEventListener('dragover', event => {
-    if (canEdit(state.order) && !state.busy && Array.from(event.dataTransfer?.types || []).includes('Files')) { event.preventDefault(); panel.classList.add('production-drop-active'); }
+    if (!draggedArtworkImage?.isConnected && canEdit(state.order) && !state.busy && Array.from(event.dataTransfer?.types || []).includes('Files')) { event.preventDefault(); panel.classList.add('production-drop-active'); }
   });
   panel.addEventListener('dragleave', event => { if (!panel.contains(event.relatedTarget)) panel.classList.remove('production-drop-active'); });
   panel.addEventListener('drop', event => {
-    if (!canEdit(state.order)) return;
+    if (draggedArtworkImage?.isConnected || !canEdit(state.order)) return;
     event.preventDefault(); panel.classList.remove('production-drop-active'); stage(state.order, event.dataTransfer.files);
   });
   window.addEventListener('beforeunload', event => { if (state.pending.length || state.busy) { event.preventDefault(); event.returnValue = ''; } });
-  window.ProductionArtworkWorkspace = { render, stage, canLeave, close() { releasePending(); state.key = ''; state.order = null; } };
+  window.ProductionArtworkWorkspace = { render, stage, canLeave, close() { draggedArtworkImage = null; viewerArtwork = null; releasePending(); state.key = ''; state.order = null; } };
 })();

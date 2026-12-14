@@ -1539,7 +1539,7 @@
         "npm run docs:check"
       ],
       "stop": [
-        "Actual existing-storefront appearance/product saves and Order Manager deployment are authorized. New storefronts and new products remain unpublished. No product/collection publication, report sending, bills or payments. Reporting requires explicit validated registration and source links; discovery alone does not enroll."
+        "New storefronts and products enter as drafts. Publish only the authorized collection and lineup after the launch checks pass. Report sending, bills and payments retain their existing workflows. Reporting requires explicit validated registration and source links."
       ]
     },
     {

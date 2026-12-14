@@ -224,7 +224,7 @@ async function run() {
     .replace("'./production-run.mjs'", JSON.stringify(require('url').pathToFileURL(path.join(root, 'order-manager-proxy', 'production-run.mjs')).href))
     .replace("'./prepared-order-drafts.mjs'", JSON.stringify(require('url').pathToFileURL(path.join(root, 'order-manager-proxy', 'prepared-order-drafts.mjs')).href))
     .replace("'./supplier-submission.mjs'", JSON.stringify(require('url').pathToFileURL(path.join(root, 'order-manager-proxy', 'supplier-submission.mjs')).href));
-  const schema = ['0001_redis_free.sql', '0002_designer_asset_metadata.sql', '0003_asset_blob_links.sql', '0004_etsy_connection_probe.sql', '0005_provider_order_shadow.sql', '0006_provider_pilot_idempotency.sql', '0007_etsy_webhook_delivery.sql', '0008_etsy_catalog_previews.sql', '0009_etsy_preview_refresh_and_supplier_skus.sql', '0010_tultex_shelf_allocation.sql', '0011_shelf_physical_reservations.sql', '0012_draft_artwork.sql', '0013_production_planning.sql', '0014_mobile_order_recognition.sql', '0015_supplier_submission_safety.sql']
+  const schema = ['0001_redis_free.sql', '0002_designer_asset_metadata.sql', '0003_asset_blob_links.sql', '0004_etsy_connection_probe.sql', '0005_provider_order_shadow.sql', '0006_provider_pilot_idempotency.sql', '0007_etsy_webhook_delivery.sql', '0008_etsy_catalog_previews.sql', '0009_etsy_preview_refresh_and_supplier_skus.sql', '0010_tultex_shelf_allocation.sql', '0011_shelf_physical_reservations.sql', '0012_draft_artwork.sql', '0013_production_planning.sql', '0014_mobile_order_recognition.sql', '0015_supplier_submission_safety.sql', '0023_order_artwork_mutations.sql']
     .map(file => fs.readFileSync(path.join(root, 'order-manager-proxy', 'migrations', file), 'utf8'))
     .join('\n');
   const module = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
@@ -503,6 +503,7 @@ async function run() {
     }
   };
   const headers = { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' };
+  let throttledLookups = 0;
   let productionState = {
     schemaVersion: 1, revision: 1, lastMutationId: null, stage: 'received',
     readiness: { blanksReady: false, printsOrdered: false, printsReady: false },
@@ -741,7 +742,7 @@ async function run() {
         return new Response(JSON.stringify({ data: { order: shopifyDetailNode() } }), { status: 200, headers: { 'Content-Type': 'application/json', 'X-Shopify-API-Version': '2026-07' } });
       }
       if (request.query.includes('PrintMOOrderDetailLineItems')) {
-        assert(!request.query.includes('variant {'), 'canonical detail pagination must not read the product variant relation');
+        assert(request.query.includes('blankVariant: metafield(namespace: "printmo_setup", key: "source_variant")'), 'canonical detail pagination must read the linked supplier variant');
         return Response.json({ data: { order: { lineItems: { nodes: [{
           id: 'gid://shopify/LineItem/102', sku: 'B002', title: 'Second Fixture Shirt', variantTitle: 'White / L',
           quantity: 1, currentQuantity: 1, customAttributes: [],
@@ -754,7 +755,7 @@ async function run() {
       }
       if (request.query.includes('PrintMOOrderDetail')) {
         assert(!request.query.includes('customer {'), 'canonical detail must not read the customer relation');
-        assert(!request.query.includes('variant {'), 'canonical detail must not read the product variant relation');
+        assert(request.query.includes('blankVariant: metafield(namespace: "printmo_setup", key: "source_variant")'), 'canonical detail must read the linked supplier variant');
         assert(request.query.includes('customerJourneySummary'), 'canonical detail must include conversion data');
         assert(request.query.includes('shippingLines'), 'canonical detail must include checkout shipping data');
         assert(request.query.includes('events(first: 25'), 'canonical detail must include the Shopify timeline');
@@ -769,7 +770,7 @@ async function run() {
         }], pageInfo: { hasNextPage: false, endCursor: null } } } } });
       }
       if (request.query.includes('PrintMOOrderLineItems')) {
-        assert(!request.query.includes('variant {'), 'canonical detail pagination must not read the product variant relation');
+        assert(request.query.includes('blankVariant: metafield(namespace: "printmo_setup", key: "source_variant")'), 'production pagination must read the linked supplier variant');
         return Response.json({ data: { order: { lineItems: { nodes: [{
           id: 'gid://shopify/LineItem/102', sku: 'B002', title: 'Second Fixture Shirt', variantTitle: 'White / L',
           quantity: 1, currentQuantity: 1, customAttributes: [], variant: { id: 'gid://shopify/ProductVariant/202' },
@@ -848,7 +849,13 @@ async function run() {
     }
     if (target.includes('/order-manager/v1/supplier/ss/order-status?orders=')) {
       const numbers = target.split('orders=')[1].split(',');
+      if (numbers.includes('46000001')) {
+        throttledLookups++;
+        return Response.json({ error: 'UPSTREAM_HTTP_429' }, { status: 502 });
+      }
+      if (numbers.includes('45000001')) return Response.json({ error: 'INVALID_SUPPLIER_RESPONSE' }, { status: 502 });
       return Response.json({ observedAt: new Date().toISOString(), items: numbers.map(orderNumber => ({
+        invoices: [{ warehouse: 'KS', invoiceNumber: '990001', lines: [{ sku: 'REVIEW-ONLY' }] }],
         orderNumber, state: orderNumber === '32526736' ? 'delivered' : 'partially_delivered',
         totalBoxes: orderNumber === '32526736' ? 1 : 2,
         deliveredBoxes: 1, boxes: [], observedAt: new Date().toISOString(),
@@ -1959,6 +1966,23 @@ async function run() {
       2,
       'deduplicated Designer bytes must retain both line-item associations'
     );
+    // A later order edit owns its exact Designer association, even after reconciliation.
+    const editedCandidate = { ...quantityFiveCandidates[0], lineItemId: 'gid://shopify/LineItem/reassigned-mockup' };
+    assert.equal((await module.copyDesignerAsset(env, 1, shopifyNode().id, editedCandidate)).assetId, linkedDuplicate.assetId);
+    await env.ORDER_DB.batch([
+      env.ORDER_DB.prepare(`INSERT INTO order_artwork_mutations
+        (id, shop_id, order_gid, asset_id, role, action, actor_id, fingerprint, result_asset_id, attempt_id, created_at)
+        VALUES (?, 1, ?, ?, 'mockup', 'assign', 'fixture:staff', 'fixture', ?, 'fixture', ?)`)
+        .bind('fixture-artwork-edit', shopifyNode().id, linkedDuplicate.assetId, linkedDuplicate.assetId, new Date().toISOString()),
+      env.ORDER_DB.prepare(`INSERT INTO order_artwork_source_overrides
+        (shop_id, order_gid, role, source_key, line_item_id, operation_id) VALUES (1, ?, 'mockup', ?, ?, ?)`)
+        .bind(shopifyNode().id, editedCandidate.previewKey, editedCandidate.lineItemId, 'fixture-artwork-edit'),
+      env.ORDER_DB.prepare('DELETE FROM asset_manifest_links WHERE asset_id = ? AND line_item_id = ?')
+        .bind(linkedDuplicate.assetId, editedCandidate.lineItemId),
+    ]);
+    assert.equal((await module.copyDesignerAsset(env, 1, shopifyNode().id, editedCandidate)).state, 'existing');
+    assert.equal((await env.ORDER_DB.prepare('SELECT COUNT(*) AS count FROM asset_manifest_links').first()).count, 2,
+      'Designer reconciliation must keep unaffected links and must not restore the superseded one');
     const batchTicketsResponse = await worker.fetch(new Request(
       'https://worker.test/order-manager/v1/assets/read-tickets',
       {
@@ -2251,6 +2275,17 @@ async function run() {
     const referencedIndex = await (await worker.fetch(new Request('https://worker.test/order-manager/blanks-batches', { headers }), env)).json();
     assert.equal(referencedIndex.batches[0].trackingNumber, 'TRACK-9', 'tracking lookup is indexed');
 
+    const lookup = (orderNumber, customHeaders = headers) => worker.fetch(new Request('https://worker.test/order-manager/blanks-batches/lookup', {
+      method: 'POST', headers: customHeaders, body: JSON.stringify({ orderNumber })
+    }), env);
+    assert.equal((await lookup('32526736', {})).status, 401, 'supplier purchase preview requires authentication');
+    assert.equal((await lookup('32526736,32526740')).status, 400, 'preview accepts just one numeric reference');
+    const shipmentPreview = await lookup('32526736');
+    assert.equal(shipmentPreview.status, 200);
+    assert.equal((await shipmentPreview.json()).item.invoices[0].lines[0].sku, 'REVIEW-ONLY');
+    const unlinked = await (await worker.fetch(new Request('https://worker.test/order-manager/blanks-batches', { headers }), env)).json();
+    assert.equal(unlinked.batches[0].supplierOrderNumber, 'SS-2001', 'preview never links a batch');
+
     const numericReference = await worker.fetch(new Request('https://worker.test/order-manager/blanks-batches', {
       method: 'PATCH', headers,
       body: JSON.stringify({ id: firstBatch.id, action: 'update-reference', supplierOrderNumber: '32526736,32526740' })
@@ -2265,6 +2300,26 @@ async function run() {
     const withStatus = await (await worker.fetch(new Request('https://worker.test/order-manager/blanks-batches', { headers }), env)).json();
     assert.equal(withStatus.batches[0].supplierStatus.state, 'partially_delivered', 'board-facing index includes observed delivery');
     assert.equal(withStatus.batches[0].receivedGarments, 1, 'carrier events do not check in physical garments');
+
+    const cachedItem = withStatus.batches[0].supplierStatus.items[0];
+    assert.equal(cachedItem.invoices[0].warehouse, 'KS');
+    assert.equal(cachedItem.invoices[0].lines, undefined, 'index does not repeat supplier line details');
+    const checkBatch = () => worker.fetch(new Request('https://worker.test/order-manager/blanks-batches/status-refresh', {
+      method: 'POST', headers, body: JSON.stringify({ id: firstBatch.id })
+    }), env);
+    const setNumbers = supplierOrderNumber => worker.fetch(new Request('https://worker.test/order-manager/blanks-batches', {
+      method: 'PATCH', headers, body: JSON.stringify({ id: firstBatch.id, action: 'update-reference', supplierOrderNumber })
+    }), env);
+    assert.equal((await setNumbers('45000001,45000002')).status, 200);
+    const isolated = (await (await checkBatch()).json()).supplierStatus;
+    assert.equal(isolated.refreshFailed, true);
+    assert.equal(isolated.items[0].state, 'unavailable', 'failed sync is visible to staff');
+    assert.equal(isolated.items[1].state, 'partially_delivered', 'one invalid purchase does not starve a valid one');
+    assert.equal(isolated.items[0].observedAt, '', 'failed refresh does not invent an observation time');
+    assert.equal((await setNumbers('46000001,46000002')).status, 200);
+    assert.equal((await (await checkBatch()).json()).supplierStatus.refreshFailed, true);
+    assert.equal(throttledLookups, 1, 'a throttled supplier is not retried by splitting the request');
+    assert.equal((await setNumbers('32526736,32526740')).status, 200);
 
     const sharedReceipt = await worker.fetch(new Request('https://worker.test/order-manager/blanks-batches', {
       method: 'PATCH', headers,
@@ -2291,18 +2346,20 @@ async function run() {
     assert.equal(confirmed.orders.filter(order => order.fullyAccounted).length, 2,
       'staff-confirmed shared SKU allocation makes exactly its assigned orders complete');
 
-    const prematurePrint = await worker.fetch(new Request(`https://worker.test/order-manager/v1/orders/${encodeURIComponent(shopifyNode().id)}/production`, {
+    const partialPrint = await worker.fetch(new Request(`https://worker.test/order-manager/v1/orders/${encodeURIComponent(shopifyNode().id)}/production`, {
       method: 'PATCH', headers,
       body: JSON.stringify({ expectedVersion: 2, patch: { printed_count: 1 }, idempotencyKey: 'mutation-print-before-materials-1' })
     }), env);
-    assert.equal(prematurePrint.status, 409, 'printed pieces require physically ready prints');
-    assert.equal((await prematurePrint.json()).error.code, 'PRINTS_NOT_READY');
+    assert.equal(partialPrint.status, 200, 'print progress can be recorded with prints pending');
+    const partialProduction = (await partialPrint.json()).production;
+    assert.equal(partialProduction.printedCount, 1);
+    assert.equal(partialProduction.printsStatus, 0, 'recording progress must preserve prints readiness');
 
     const completedMutation = await worker.fetch(new Request(`https://worker.test/order-manager/v1/orders/${encodeURIComponent(shopifyNode().id)}/production`, {
       method: 'PATCH',
       headers,
       body: JSON.stringify({
-        expectedVersion: 2,
+        expectedVersion: partialProduction.version,
         patch: { stage: 'completed', printed_count: 3, prints_status: 1 },
         idempotencyKey: 'mutation-completed-1'
       })
@@ -2320,7 +2377,7 @@ async function run() {
       method: 'PATCH',
       headers,
       body: JSON.stringify({
-        expectedVersion: 3,
+        expectedVersion: completedJson.production.version,
         patch: { archived_at: 'untrusted-client-time' },
         idempotencyKey: 'mutation-archive-1'
       })
@@ -2338,7 +2395,7 @@ async function run() {
       method: 'PATCH',
       headers,
       body: JSON.stringify({
-        expectedVersion: 3,
+        expectedVersion: completedJson.production.version,
         patch: { archived_at: null },
         idempotencyKey: 'mutation-reopen-1'
       })
@@ -2356,7 +2413,7 @@ async function run() {
       method: 'PATCH',
       headers,
       body: JSON.stringify({
-        expectedVersion: 3,
+        expectedVersion: completedJson.production.version,
         patch: { stage: 'to_order' },
         idempotencyKey: 'mutation-reset-batch-stage-1'
       })
@@ -3158,10 +3215,11 @@ async function run() {
   );
   assert(
     sharedDetailRenderer.includes("status.textContent = `Notes were not saved:")
-      && sharedDetailRenderer.includes("confirmBtn.textContent = 'Try again'")
       && sharedDetailRenderer.includes('function saveProductionProgress')
       && sharedDetailRenderer.includes('createProgressSaveCoordinator')
-      && sharedDetailRenderer.includes('progressSaveStatus(`Saving ${state.desiredProgress} / ${state.total}…`)'),
+      && sharedDetailRenderer.includes('productionProgressErrorMessage(state.error, state)')
+      && sharedDetailRenderer.includes("progressSaveStatus('Saving…')")
+      && previewHtml.includes('id="progress-retry"'),
     'mobile/legacy notes and progress mutations must retain input, coalesce optimistic changes, and expose save state'
   );
   assert(
@@ -3713,11 +3771,10 @@ async function run() {
     'Ready to Print tabs must separate canonical print/completed stages while retaining fulfilled completed orders'
   );
   assert(
-    fs.readFileSync(path.join(root, 'order-manager-web', 'order-detail-state.js'), 'utf8').includes("return 'completed'")
-      && fs.readFileSync(path.join(root, 'order-manager-web', 'order-detail-state.js'), 'utf8').includes("return 'print'")
+    fs.readFileSync(path.join(root, 'order-manager-web', 'order-detail-state.js'), 'utf8').includes("return total > 0 && progress === total ? 'completed' : 'print'")
       && sharedRenderer.includes("stageChanged")
-      && sharedRenderer.includes("Order moved to Printed")
-      && sharedRenderer.includes("Order returned to To Print"),
+      && sharedRenderer.includes("Moved to Printed")
+      && sharedRenderer.includes("Returned to To Print"),
     'progress changes must atomically advance and reverse the canonical production stage with visible feedback'
   );
   const previewCss = fs.readFileSync(path.join(root, 'order-manager-web', 'shopify-preview.css'), 'utf8');
@@ -3783,9 +3840,11 @@ async function run() {
   assert(
     blanksFoundation.includes('function setupMarkInCartOrdered()')
       && blanksFoundation.includes("document.getElementById('blanks-mark-ordered-btn')")
-      && blanksFoundation.includes("applyBatchAwareOrderMove(orderNames, 'blanks', { blanksOrdered: 1 })")
+      && blanksFoundation.includes("const patch = { status: 'blanks', blanksOrdered: 1 };")
+      && blanksFoundation.includes("await applyOptimisticOrderUpdate(orderNames, patch, async names =>")
+      && blanksFoundation.includes("await persistOrderMove(names, 'blanks', patch);")
       && !blanksFoundation.includes('patchMarkInCartOrdered'),
-    'Mark In Cart Ordered must directly persist all cart orders as canonical blanks_ordered state'
+    'Mark In Cart Ordered must display the pending move and persist the selected canonical blanks_ordered stages'
   );
   const workerSource = fs.readFileSync(path.join(root, 'order-manager-proxy', 'worker.js'), 'utf8');
   assert(
@@ -3922,7 +3981,7 @@ async function run() {
   const shimContext = vm.createContext({
     document: { body: {} },
     window: {},
-    console, Map, Set, Number, String, Array, Object, URL
+    console, Map, Set, Number, String, Array, Object, URL, setTimeout, clearTimeout, AbortController
   });
   vm.runInContext(webShimCode, shimContext);
   const { candidateLineItem, candidateOrderToBoard } = shimContext;

@@ -28,17 +28,34 @@
     };
   }
 
-  // Calendar dates stay literal; urgency is evaluated in the shop's timezone.
+  // Use the shop's calendar day even for devices in a different time zone.
+  const shopCalendar = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit'
+  });
+  function shopToday(now = new Date()) {
+    const parts = shopCalendar.formatToParts(now);
+    const part = type => parts.find(entry => entry.type === type).value;
+    return `${part('year')}-${part('month')}-${part('day')}`;
+  }
+
+  // UTC arithmetic on literal dates keeps weekdays fixed across DST changes.
+  function targetDateWeek(anchor, offset = 0) {
+    const day = new Date(`${anchor}T00:00:00Z`);
+    day.setUTCDate(day.getUTCDate() - day.getUTCDay() + offset * 7);
+    return Array.from({ length: 7 }, () => {
+      const iso = day.getUTCFullYear() >= 1 && day.getUTCFullYear() <= 9999
+        ? day.toISOString().slice(0, 10) : null;
+      day.setUTCDate(day.getUTCDate() + 1);
+      return iso;
+    });
+  }
+
   function targetDatePresentation(order, now = new Date()) {
     const value = order?.targetDate;
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < '0001-01-01') return null;
     const date = new Date(`${value}T00:00:00Z`);
     if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) return null;
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit'
-    }).formatToParts(now);
-    const part = type => parts.find(entry => entry.type === type).value;
-    const today = `${part('year')}-${part('month')}-${part('day')}`;
+    const today = shopToday(now);
     const dayDifference = Math.round((date.getTime() - Date.parse(`${today}T00:00:00Z`)) / 86400000);
     const full = new Intl.DateTimeFormat('en-US', {
       timeZone: 'UTC', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
@@ -122,148 +139,156 @@
 
   function createProgressSaveCoordinator({ commit, notify = () => {} } = {}) {
     if (typeof commit !== 'function') throw new TypeError('A progress commit function is required.');
-    const states = new WeakMap();
+    const states = new Map();
+    const keyFor = order => orderDraftKey(order) || order;
 
-    const normalizedCount = (value, total) => {
-      const count = Number(value);
-      const maximum = Math.max(0, Number(total) || 0);
-      if (!Number.isInteger(count)) return null;
-      return Math.min(maximum, Math.max(0, count));
-    };
+    function intendedStage(order, total, progress) {
+      const stage = order.productionStage;
+      if (!order._candidate || !['print', 'completed'].includes(stage)) return null;
+      return total > 0 && progress === total ? 'completed' : 'print';
+    }
 
-    const intendedStage = (order, state, progress) => {
-      const currentStage = state.confirmedStage || order.productionStage || '';
-      if (!order?._candidate || !['print', 'completed'].includes(currentStage)) return null;
-      if (state.total > 0 && progress === state.total) return 'completed';
-      if (currentStage === 'completed' && progress < state.total) return 'print';
-      return currentStage;
-    };
-
-    const stateFor = (order, options = {}) => {
-      let state = states.get(order);
-      if (!state) {
-        state = {
-          confirmedProgress: Math.max(0, Number(order?.progress) || 0),
-          confirmedStage: order?.productionStage || '',
-          confirmedVersion: Number(order?._version ?? 0),
-          desiredProgress: Math.max(0, Number(order?.progress) || 0),
-          total: Math.max(0, Number(options.total ?? order?.totalApparel) || 0),
-          update: options.update,
-          saving: false,
-          promise: null
-        };
-        states.set(order, state);
-      } else {
-        state.total = Math.max(0, Number(options.total ?? order?.totalApparel ?? state.total) || 0);
-        if (typeof options.update === 'function') state.update = options.update;
-        if (!state.saving && !order?._progressMutationPending) {
-          state.confirmedProgress = Math.max(0, Number(order?.progress) || 0);
-          state.confirmedStage = order?.productionStage || state.confirmedStage;
-          state.confirmedVersion = Number(order?._version ?? state.confirmedVersion);
-          state.desiredProgress = state.confirmedProgress;
+    function updateOrder(state, pending) {
+      for (const view of state.views) {
+        if (!pending && Number(view._version) > state.confirmedVersion) {
+          view._progressMutationPending = false;
+          delete view._progressDesired;
+          continue;
         }
+        view._progressMutationPending = pending;
+        view.progress = pending ? state.desiredProgress : state.confirmedProgress;
+        if (pending) view._progressDesired = state.desiredProgress;
+        else {
+          delete view._progressDesired;
+          view._version = state.confirmedVersion;
+        }
+        if (state.confirmedStage) view.productionStage = state.confirmedStage;
       }
-      return state;
-    };
-
-    const paintDesired = (order, state) => {
-      order.progress = state.desiredProgress;
-      const stage = intendedStage(order, state, state.desiredProgress);
-      if (stage) {
-        order.productionStage = stage;
-        order.status = 'print';
-      }
-      order._progressDesired = state.desiredProgress;
       state.update?.();
-    };
+    }
 
-    const adoptCommittedResult = (order, state, target, stage, result) => {
-      const production = result?.production || {};
-      const hasPrintedCount = Object.prototype.hasOwnProperty.call(production, 'printedCount');
-      const hasVersion = Object.prototype.hasOwnProperty.call(production, 'version')
-        || Object.prototype.hasOwnProperty.call(production, 'revision');
-      state.confirmedProgress = hasPrintedCount
-        ? Math.max(0, Number(production.printedCount) || 0)
-        : target;
-      state.confirmedStage = production.stage || stage || order.productionStage || state.confirmedStage;
-      state.confirmedVersion = hasVersion
-        ? Number(production.version ?? production.revision)
-        : Number(order._version ?? state.confirmedVersion);
-      order.progress = state.confirmedProgress;
-      if (state.confirmedStage) order.productionStage = state.confirmedStage;
-      if (hasVersion) order._version = state.confirmedVersion;
-    };
+    function adoptProduction(order, state, production, fallbackCount, fallbackStage) {
+      const count = production.printedCount ?? fallbackCount;
+      state.confirmedProgress = Math.max(0, Number(count) || 0);
+      state.confirmedStage = production.stage || fallbackStage || state.confirmedStage;
+      state.confirmedVersion = Number(production.version ?? production.revision ?? order._version ?? state.confirmedVersion);
+      if (Number.isInteger(production.garmentCount) && production.garmentCount >= 0) {
+        state.total = production.garmentCount;
+        for (const view of state.views) view.totalApparel = state.total;
+      }
+    }
 
-    const flush = async (order, state) => {
+    async function flush(order, state) {
       state.saving = true;
-      const startingStage = state.confirmedStage;
+      state.error = null;
+      updateOrder(state, true);
       notify({ phase: 'saving', order, state });
+      const startingStage = state.confirmedStage;
+      let attempt;
       try {
-        while (
-          state.desiredProgress !== state.confirmedProgress
-          || (intendedStage(order, state, state.desiredProgress)
-            && intendedStage(order, state, state.desiredProgress) !== state.confirmedStage)
-        ) {
-          const target = state.desiredProgress;
-          const stage = intendedStage(order, state, target);
-          const result = await commit(order, target, stage);
-          adoptCommittedResult(order, state, target, stage, result);
-          if (state.desiredProgress !== state.confirmedProgress) paintDesired(order, state);
+        while (state.retryAttempt || state.desiredProgress !== state.confirmedProgress) {
+          attempt = state.retryAttempt || {
+            target: state.desiredProgress,
+            stage: intendedStage(order, state.total, state.desiredProgress),
+            mode: state.mode,
+            baseCount: state.mode === 'absolute' ? state.baseCount : state.confirmedProgress,
+            baseTotal: state.baseTotal,
+            change: state.change,
+          };
+          const previousProgress = state.confirmedProgress;
+          const result = await commit(order, attempt.target, attempt.stage, attempt);
+          adoptProduction(order, state, result?.production || {}, attempt.target, attempt.stage);
+          state.retryAttempt = null;
+          if (state.change === attempt.change) {
+            state.desiredProgress = state.confirmedProgress;
+          } else if (state.mode === 'increment') {
+            state.desiredProgress = state.confirmedProgress + Math.max(0, state.desiredProgress - attempt.target);
+          } else if (state.baseCount === previousProgress && state.confirmedProgress === attempt.target) {
+            // Advance past our own save while preserving conflicts with external count changes.
+            state.baseCount = state.confirmedProgress;
+          }
+          updateOrder(state, true);
         }
-        order.progress = state.confirmedProgress;
-        order.productionStage = state.confirmedStage || order.productionStage;
-        state.update?.();
-        notify({
-          phase: 'saved',
-          order,
-          state,
-          stageChanged: Boolean(startingStage && state.confirmedStage && startingStage !== state.confirmedStage)
-        });
-        return true;
       } catch (error) {
-        const orderVersion = Number(order?._version ?? state.confirmedVersion);
-        if (orderVersion > state.confirmedVersion) {
-          state.confirmedVersion = orderVersion;
-          state.confirmedProgress = Math.max(0, Number(order.progress) || 0);
-          state.confirmedStage = order.productionStage || state.confirmedStage;
+        const current = error?.details?.current;
+        if (current?.printedCount !== undefined) {
+          adoptProduction(order, state, current, state.confirmedProgress);
+        } else if (Number(order._version) > state.confirmedVersion) {
+          adoptProduction(order, state, {}, order.progress, order.productionStage);
         }
-        state.desiredProgress = state.confirmedProgress;
-        order.progress = state.confirmedProgress;
-        order.productionStage = state.confirmedStage || order.productionStage;
-        state.update?.();
-        notify({ phase: 'error', order, state, error });
-        return false;
-      } finally {
+        state.retryAttempt = error?.retryRequest && attempt
+          ? { ...attempt, retryRequest: error.retryRequest }
+          : null;
+        state.error = error;
         state.saving = false;
         state.promise = null;
-        order._progressMutationPending = false;
-        delete order._progressDesired;
+        updateOrder(state, false);
+        notify({ phase: 'error', order, state, error });
+        return false;
       }
-    };
+
+      state.saving = false;
+      state.promise = null;
+      updateOrder(state, false);
+      notify({
+        phase: 'saved', order, state,
+        stageChanged: Boolean(startingStage && state.confirmedStage && startingStage !== state.confirmedStage),
+      });
+      if (!state.saving) states.delete(keyFor(order));
+      return true;
+    }
+
+    function request(order, nextProgress, options = {}) {
+      if (!order) return Promise.resolve(false);
+      const total = Number(options.total ?? order.totalApparel);
+      const target = Number(nextProgress);
+      if (!Number.isInteger(total) || !Number.isInteger(target) || target < 0 || target > total) return Promise.resolve(false);
+      const key = keyFor(order);
+      const saved = Math.max(0, Number(order.progress) || 0);
+      const state = states.get(key) || {
+        confirmedProgress: saved,
+        confirmedStage: order.productionStage || '',
+        confirmedVersion: Number(order._version) || 0,
+        change: 0,
+        views: new Set(),
+      };
+      states.set(key, state);
+      state.views.add(order);
+      if (options.replacePending && options.mode === 'absolute' && state.error?.requiresReview) state.retryAttempt = null;
+      state.desiredProgress = target;
+      state.total = total;
+      state.mode = options.mode || 'absolute';
+      state.baseCount = options.baseCount ?? state.confirmedProgress;
+      state.baseTotal = options.baseTotal ?? total;
+      if (options.update) state.update = options.update;
+      state.change += 1;
+      if (!state.saving) state.promise = flush(order, state);
+      else {
+        updateOrder(state, true);
+        notify({ phase: 'saving', order, state });
+      }
+      return state.promise;
+    }
 
     return {
-      request(order, nextProgress, options = {}) {
-        if (!order) return Promise.resolve(false);
-        const state = stateFor(order, options);
-        const target = normalizedCount(nextProgress, state.total);
-        if (target === null) return Promise.resolve(false);
-        state.desiredProgress = target;
-        order._progressMutationPending = true;
-        paintDesired(order, state);
-        notify({ phase: 'optimistic', order, state });
-        if (!state.saving) state.promise = flush(order, state);
+      request,
+      retry(order, update) {
+        const state = order && states.get(keyFor(order));
+        if (!state?.error || state.saving) return Promise.resolve(false);
+        state.views.add(order);
+        if (update) state.update = update;
+        state.promise = flush(order, state);
         return state.promise;
       },
-      isPending(order) {
-        return Boolean(order && states.get(order)?.saving);
+      stateFor(order) {
+        return order ? states.get(keyFor(order)) || null : null;
       },
-      stateFor(order, options = {}) {
-        return order ? stateFor(order, options) : null;
-      }
     };
   }
 
   return {
+    shopToday,
+    targetDateWeek,
     targetDatePresentation,
     isRushOrder,
     createProgressSaveCoordinator,

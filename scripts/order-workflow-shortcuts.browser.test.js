@@ -23,8 +23,8 @@ test('receiving shortcuts and saved-run printing work in a real browser at deskt
   window.fixture={calls:[],failAt:0,printCalls:0,serverBatch:{id:'batch',label:'Synthetic shipment',supplierOrderNumber:'12345',manifest:[shared('one'),shared('two'),shared('three'),shared('short',3)],orders:[],orderNames:[],totals:{expectedGarments:20,receivedGarments:18,missingGarments:2}},run:{revision:1,orders:allOrders.map(order=>({provider:'shopify',id:order._gid}))}};
   const clone=value=>JSON.parse(JSON.stringify(value));
   window.api={listBlanksBatches:async()=>({batches:[{id:'batch',supplierOrderNumber:'12345',orderNames:[],expectedGarments:20,receivedGarments:18,missingGarments:2,pendingAllocationLines:fixture.serverBatch.manifest.filter(l=>!l.allocationConfirmed).length,supplierStatus:{state:'delivered'}},{id:'clean',supplierOrderNumber:'999',expectedGarments:2,receivedGarments:2,missingGarments:0,pendingAllocationLines:0},{id:'allocation',supplierOrderNumber:'888',expectedGarments:4,receivedGarments:4,missingGarments:0,pendingAllocationLines:1}]}),getBlanksBatch:async()=>({batch:clone(fixture.serverBatch)}),confirmBlanksBatchAllocation:async(id,key,allocations)=>{fixture.calls.push({id,key,allocations});if(fixture.failAt===fixture.calls.length)throw Error('Synthetic save interruption');fixture.serverBatch.manifest.find(l=>l.itemKey===key).allocationConfirmed=true;return{batch:clone(fixture.serverBatch)};},getProductionRun:async()=>clone(fixture.run)};
-  </script><script src="/receiving-review-model.js"></script><script src="/blanks-batches.js"></script><script src="/production-planner-model.js"></script><script src="/production-run-checklist.js"></script><script src="/production-planner.js"></script></body></html>`;
-  const allowed = ['desktop.css', 'mobile.css', 'dashboard-controls.css', 'production-planner.css', 'receiving-review-model.js', 'blanks-batches.js', 'production-planner-model.js', 'production-run-checklist.js', 'production-planner.js'];
+  </script><script src="/receiving-review-model.js"></script><script src="/material-batch-ui.js"></script><script src="/blanks-batches.js"></script><script src="/production-planner-model.js"></script><script src="/production-run-checklist.js"></script><script src="/production-planner.js"></script></body></html>`;
+  const allowed = ['desktop.css', 'mobile.css', 'dashboard-controls.css', 'production-planner.css', 'receiving-review-model.js', 'material-batch-ui.js', 'blanks-batches.js', 'production-planner-model.js', 'production-run-checklist.js', 'production-planner.js'];
   const server = http.createServer(async (req, res) => {
     if (req.url === '/') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end(fixture); }
     const file = req.url.slice(1); if (!allowed.includes(file)) { res.statusCode = 404; return res.end(); }
@@ -49,6 +49,28 @@ test('receiving shortcuts and saved-run printing work in a real browser at deskt
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: 'http://127.0.0.1:' + server.address().port });
     await wait('window.productionPlanner && window.blanksBatchFoundation');
+    // Lookups only suggest complete purchase matches. No order is touched until staff confirm.
+    await evaluate(`window.api.lookupSupplierOrder=async orderNumber=>({item:{
+      orderNumber, linesComplete:true, state:orderNumber==='999999'?'canceled':'in_transit', totalBoxes:1,
+      invoices:[{warehouse:'TX',linesComplete:true,lines:[{sku:'SKU1',qtyOrdered:2}]}]
+    }});
+    window.startReview=()=>{window.reviewed=undefined;materialBatchUi.pick({kind:'apparel',orders:allOrders,showSupplier:true}).then(value=>window.reviewed=value)};
+    window.setReference=n=>{const input=document.querySelector('.material-batch-dialog input[placeholder*="delivery"]');input.value=n;input.dispatchEvent(new Event('input',{bubbles:true}))};
+    startReview();setReference('#123456');`);
+    await click('.material-batch-dialog .supplier-order-lookup button');
+    await wait('document.querySelector(".material-batch-dialog .supplier-order-lookup").textContent.includes("1 suggested")');
+    assert.equal(await evaluate('document.querySelectorAll(".material-batch-dialog .saved-sheet-row input:checked").length'),1);
+    await evaluate('setReference("999999")');
+    assert.equal(await evaluate('document.querySelector(".material-batch-dialog .saved-sheet-save").disabled'),true);
+    await click('.material-batch-dialog .supplier-order-lookup button');
+    await wait('document.querySelector(".material-batch-dialog input:invalid")');
+    await evaluate('setReference("#123456")');
+    await click('.material-batch-dialog .supplier-order-lookup button');
+    await wait('!document.querySelector(".material-batch-dialog .saved-sheet-save").disabled');
+    await click('.material-batch-dialog .saved-sheet-save');
+    await wait('window.reviewed');
+    assert.deepEqual(await evaluate('[reviewed.supplierOrderNumber,...reviewed.orders.map(o=>o._gid)]'),['123456','g1']);
+    assert.equal(await evaluate('fixture.calls.length'),0);
     await evaluate('blanksBatchFoundation.openReceiveOverlay()'); await wait('document.querySelectorAll(".blanks-receive-batch-card").length===3');
     await click('#blanks-receive-attention-only');
     assert.equal(await evaluate('document.querySelectorAll(".blanks-receive-batch-card").length'), 2);
@@ -85,7 +107,7 @@ test('receiving shortcuts and saved-run printing work in a real browser at deskt
     assert.deepEqual(await evaluate('fixture.calls.slice(2).map(c=>c.key)'), ['two', 'three']);
     assert.equal(await evaluate('fixture.serverBatch.manifest[3].allocationConfirmed'), false);
     // Full-purchase receipt accepts untouched shared allocations and retains a metadata draft.
-    await evaluate(`fixture.serverBatch.createdAt='2026-11-13T16:00:00Z';fixture.serverBatch.updatedAt='saved-version';fixture.fullReceipts=0;window.confirm=()=>true;window.api.receiveFullBlanksBatch=async(id,version)=>{if(version!=='saved-version')throw Error('wrong receipt scope');fixture.fullReceipts++;fixture.serverBatch.manifest.forEach(line=>{line.receivedQty=line.expectedQty;line.allocationConfirmed=true});fixture.serverBatch.totals.receivedGarments=20;fixture.serverBatch.totals.missingGarments=0;return{batch:structuredClone(fixture.serverBatch),receiptResults:[]}}`);
+    await evaluate(`fixture.serverBatch.createdAt='2026-11-13T16:00:00Z';fixture.serverBatch.updatedAt='saved-version';fixture.fullReceipts=0;window.confirm=()=>true;window.api.receiveFullBlanksBatch=async(id,version,move)=>{if(version!=='saved-version'||move!==true)throw Error('wrong receipt scope');fixture.fullReceipts++;fixture.serverBatch.manifest.forEach(line=>{line.receivedQty=line.expectedQty;line.allocationConfirmed=true});fixture.serverBatch.totals.receivedGarments=20;fixture.serverBatch.totals.missingGarments=0;return{batch:structuredClone(fixture.serverBatch),receiptResults:[]}}`);
     await click('#blanks-receive-refresh'); await wait('document.getElementById("blanks-receive-reference-date").value==="2026-11-13"');
     await evaluate("document.getElementById('blanks-receive-reference-label').value='Draft batch name'");
     await click('#blanks-receive-mark-all'); await wait('fixture.fullReceipts===1 && !document.getElementById("blanks-receive-mark-all").disabled');

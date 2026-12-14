@@ -22,3 +22,8 @@
 .material-batch-dialog button { min-height: 44px; padding: 8px 12px; cursor: pointer; border: 1px solid #CBD5E1; border-radius: 6px; background: #FFF; color: #334155; font: inherit; }
 .material-batch-dialog button.saved-sheet-save { color: #FFF; background: #1765C1; }
 .material-batch-dialog .saved-sheet-row > span { gap: 3px; }
+.supplier-order-lookup { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.supplier-order-lookup > span { flex: 1 1 185px; font-size: 13px; color: #38516c; overflow-wrap: anywhere; }
+.supplier-order-lookup details { max-height: 130px; overflow: auto; margin: 4px 0; }
+.supplier-order-lookup summary { cursor: pointer; color: #155db1; }
+body:not([data-order-source="shopify"]) .supplier-order-lookup { display: none; }

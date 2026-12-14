@@ -7,12 +7,13 @@ const GID = (value, type) => new RegExp(`^gid://shopify/${type}/[1-9][0-9]{0,24}
 const META = 'fields { key type value reference { ... on MediaImage { id fileStatus image { url } } } }';
 const BRAND = `id type handle updatedAt ${META} capabilities { publishable { status } } definition { type capabilities { publishable { enabled } } fieldDefinitions { key required type { name } } }`;
 const MARKER = 'setupId:metafield(namespace:"printmo_setup",key:"plan_id"){value}';
+const SKU_PREFIX = { key: 'storefront_sku_prefix', selection: 'storefrontSkuPrefix:metafield(namespace:"printmo_setup",key:"storefront_sku_prefix"){value}' };
 export const SETUP_EXECUTION_OPERATIONS = Object.freeze({
   access: 'query StorefrontSetupAccess { currentAppInstallation { accessScopes { handle } } }',
   context: `query StorefrontSetupContext($partner:ID!,$collection:ID!){metaobject(id:$partner){${BRAND}} collection(id:$collection){id title handle partner:metafield(namespace:"custom",key:"partner_reference"){value}}}`,
   definition: 'query StorefrontSetupDefinition { metaobjectDefinitionByType(type:"partner_branding") { type capabilities { publishable { enabled } } fieldDefinitions { key required type { name } } } }',
   variantNodes: 'query StorefrontSetupSelectedVariants($ids:[ID!]!){nodes(ids:$ids){... on ProductVariant{id sku price selectedOptions{name value} product{id status partner:metafield(namespace:"custom",key:"partner_reference"){value} collection:metafield(namespace:"custom",key:"partner_collection"){value}}}}}',
-  existing: `query StorefrontSetupExisting($handle:String!,$branding:MetaobjectHandleInput!){productByIdentifier(identifier:{handle:$handle}){id status handle ${MARKER} variants(first:100){nodes{id selectedOptions{name value}} pageInfo{hasNextPage}}} metaobjectByHandle(handle:$branding){${BRAND}} collectionByHandle(handle:$handle){id handle ${MARKER} partner:metafield(namespace:"custom",key:"partner_reference"){value}}}`,
+  existing: `query StorefrontSetupExisting($handle:String!,$branding:MetaobjectHandleInput!){productByIdentifier(identifier:{handle:$handle}){id status handle ${MARKER} ${SKU_PREFIX.selection} variants(first:100){nodes{id sku selectedOptions{name value}} pageInfo{hasNextPage}}} metaobjectByHandle(handle:$branding){${BRAND}} collectionByHandle(handle:$handle){id handle ${MARKER} partner:metafield(namespace:"custom",key:"partner_reference"){value}}}`,
   branding: `mutation StorefrontSetupBranding($handle:MetaobjectHandleInput!,$input:MetaobjectUpsertInput!){metaobjectUpsert(handle:$handle,metaobject:$input){metaobject{id handle capabilities{publishable{status}}} userErrors{field message code}}}`,
   collection: 'mutation StorefrontSetupCollection($input:CollectionInput!){collectionCreate(input:$input){collection{id handle} userErrors{field message}}}',
   product: 'mutation StorefrontSetupProduct($identifier:ProductSetIdentifiers!,$input:ProductSetInput!){productSet(identifier:$identifier,input:$input,synchronous:true){product{id title handle status} userErrors{field message code}}}',
@@ -25,6 +26,33 @@ const appearanceKeys = { logoUrl: 'logo', desktopBannerUrl: 'hero_banner_desktop
 const canonicalUrl = value => { try { const u = new URL(value); return u.protocol === 'https:' && u.hostname === 'cdn.shopify.com' ? u.origin + u.pathname : ''; } catch { return ''; } };
 const meta = (key, value, type = 'single_line_text_field', namespace = 'printmo_setup') => ({ namespace, key, value, type });
 const signature = options => JSON.stringify([...options].sort((a,b) => a.name.localeCompare(b.name)).map(x=>[x.name,x.value]));
+
+function skuCode(value, fallback) {
+  return value.normalize('NFKD').replace(/\p{M}/gu, '').toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24).replace(/-+$/g, '') || fallback;
+}
+
+function prepareStorefrontSkus(existing, variants, ownerName, designName, planId) {
+  const prefix = existing?.storefrontSkuPrefix?.value
+    || `SF-${skuCode(ownerName, 'STORE')}-${skuCode(designName, 'MERCH')}-${planId.replaceAll('-', '').toUpperCase()}-`;
+  if (!/^SF-(?:[A-Z0-9]+-){2,}$/.test(prefix)) {
+    fail('SETUP_SKU_PREFIX_INVALID', 'Review the saved storefront SKU prefix before adding variants.');
+  }
+  const previous = new Map((existing?.variants?.nodes || []).map(v => [signature(v.selectedOptions), v]));
+  const used = new Set([...previous.values()].map(v => v.sku).filter(Boolean));
+  const variantFields = variants.map(v => {
+    const match = previous.get(signature(v.selectedOptions));
+    if (match) return { id: match.id };
+    if (typeof v.sku !== 'string' || !v.sku.trim()) {
+      fail('SETUP_SOURCE_SKU_REQUIRED', 'A selected catalog variant has no blank SKU. Choose a variant with a supplier SKU.');
+    }
+    const sku = prefix + v.sku;
+    if (used.has(sku)) fail('SETUP_STOREFRONT_SKU_DUPLICATE', 'Selected variants would share a storefront SKU. Check their catalog blank SKUs.');
+    used.add(sku);
+    return { sku };
+  });
+  return { prefix, variantFields };
+}
 export function createStorefrontSetupExecution({db, shopId, graphql, setup, shopDomain, now = () => new Date()}) {
   if (!db?.prepare || !setup?.getDraft || !graphql || !/^[a-z0-9-]+\.myshopify\.com$/.test(shopDomain)) throw new TypeError('Shop-scoped setup execution dependencies are required.');
   async function call(key, variables = {}) {
@@ -103,6 +131,9 @@ export function createStorefrontSetupExecution({db, shopId, graphql, setup, shop
     const files=[];for(const photo of draft.product.photos){const fileId=await imageFile(photo.url,known);if(!files.some(x=>x.id===fileId))files.push({id:fileId});}
     const handle='printmo-setup-'+id, brandingHandle={type:'partner_branding',handle};
     const existing=await call('existing',{handle,branding:brandingHandle});owned(existing.productByIdentifier,id);
+    const ownerName = context.brand?.fields?.find(field => field.key === 'name')?.value || draft.owner.name;
+    const designName = draft.product.designName || draft.product.title;
+    prepareStorefrontSkus(existing.productByIdentifier, variants, ownerName, designName, id);
     if(!reuseExistingBranding && existing.metaobjectByHandle?.capabilities?.publishable?.status && existing.metaobjectByHandle.capabilities.publishable.status!=='DRAFT')fail('SETUP_BRANDING_ALREADY_ACTIVE','The setup branding was activated in Shopify. Review it there before continuing.',409);
     const milliseconds=now().getTime(),lease=crypto.randomUUID(),stamp=now().toISOString();
     const claim=await db.prepare(`INSERT INTO storefront_setup_execution(shop_id,draft_id,revision,state,lease_id,lease_until,result_json,updated_by,updated_at) SELECT ?,?,?,'running',?,?,'{}',?,? WHERE EXISTS(SELECT 1 FROM storefront_setup_drafts d WHERE d.shop_id=? AND d.id=? AND d.revision=?) ON CONFLICT(shop_id,draft_id) DO UPDATE SET revision=excluded.revision,state='running',lease_id=excluded.lease_id,lease_until=excluded.lease_until,updated_by=excluded.updated_by,updated_at=excluded.updated_at WHERE storefront_setup_execution.lease_until < ? AND EXISTS(SELECT 1 FROM storefront_setup_drafts d WHERE d.shop_id=? AND d.id=? AND d.revision=?)`).bind(shopId,id,row.revision,lease,milliseconds+120000,actor,stamp,shopId,id,row.revision,milliseconds,shopId,id,row.revision).run();
@@ -122,11 +153,11 @@ export function createStorefrontSetupExecution({db, shopId, graphql, setup, shop
       output.collection={id:collectionId,existing:Boolean(draft.collectionId)};await checkpoint('running');
       const partnerId=draft.partnerId||brand.metaobject.id;
       const variantImage = v => { const color=v.selectedOptions.find(o=>/^(color|colour)$/i.test(o.name))?.value; if(!color)return {}; const photos=draft.product.photos.filter(p=>p.color.trim().toLowerCase()===color.toLowerCase()); const photo=photos.find(p=>/^front$/i.test(p.view))||photos[0]; return photo ? {file:{id:known.get(canonicalUrl(photo.url))}} : {}; }; 
-      const oldVariants=new Map((existing.productByIdentifier?.variants?.nodes||[]).map(v=>[signature(v.selectedOptions),v.id]));
       const options=[];for(const variant of variants)for(const option of variant.selectedOptions){let entry=options.find(o=>o.name===option.name);if(!entry){entry={name:option.name,position:options.length+1,values:[]};options.push(entry);}if(!entry.values.some(v=>v.name===option.value))entry.values.push({name:option.value});}
       const prices=draft.product.retailPrices;
       const refreshed=await call('existing',{handle,branding:brandingHandle});owned(refreshed.productByIdentifier,id);
-      const product=await mutation('product',{identifier:{handle},input:{handle,title:draft.product.title,status:'DRAFT',productOptions:options,collections:[collectionId],...(files.length?{files}:{}),metafields:[meta('plan_id',id),meta('source_product',draft.product.sourceProductId,'product_reference'),meta('partner_reference',partnerId,'metaobject_reference','custom'),meta('partner_collection',collectionId,'collection_reference','custom')],variants:variants.map(v=>({...oldVariants.has(signature(v.selectedOptions))?{id:oldVariants.get(signature(v.selectedOptions))}:{},...variantImage(v),sku:v.sku,price:(prices[v.id]/100).toFixed(2),optionValues:v.selectedOptions.map(o=>({optionName:o.name,name:o.value})),metafields:[meta('source_variant',v.id,'variant_reference')]}))}},'productSet');
+      const skus=prepareStorefrontSkus(refreshed.productByIdentifier,variants,ownerName,designName,id);
+      const product=await mutation('product',{identifier:{handle},input:{handle,title:draft.product.title,status:'DRAFT',productOptions:options,collections:[collectionId],...(files.length?{files}:{}),metafields:[meta('plan_id',id),meta(SKU_PREFIX.key,skus.prefix),meta('source_product',draft.product.sourceProductId,'product_reference'),meta('partner_reference',partnerId,'metaobject_reference','custom'),meta('partner_collection',collectionId,'collection_reference','custom')],variants:variants.map((v,i)=>({...skus.variantFields[i],...variantImage(v),price:(prices[v.id]/100).toFixed(2),optionValues:v.selectedOptions.map(o=>({optionName:o.name,name:o.value})),metafields:[meta('source_variant',v.id,'variant_reference')]}))}},'productSet');
       if(!product.product?.id || product.product.status!=='DRAFT')fail('SETUP_PRODUCT_NOT_DRAFT','Shopify did not confirm an unpublished draft. Review the result before retrying.',503);
       output.product={...product.product,adminUrl:`https://admin.shopify.com/store/${shopDomain.split('.')[0]}/products/${product.product.id.split('/').pop()}`};output.sourceProductId=draft.product.sourceProductId;output.variantCount=variants.length;output.message='Branding and product drafts are ready in Shopify. Nothing was published.';await checkpoint('complete');return result(id);
     }catch(error){output.message=error.status<500?error.message:'Shopify could not confirm the entire action. Retry reconciles the same setup handles.';await checkpoint('needs-review');throw error;}

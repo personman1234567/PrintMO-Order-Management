@@ -9,7 +9,7 @@
     panel.setAttribute('popover', 'manual'); panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-labelledby', 'production-workload-title');
     panel.setAttribute('aria-describedby', 'production-workload-scope');
-    panel.innerHTML = '<div class="production-workload-heading"><h3 id="production-workload-title" tabindex="-1">Garments in To Print</h3><button type="button" aria-label="Close garment breakdown"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div><p id="production-workload-scope">Full order quantities across all sizes and colors. Counts change when orders leave To Print.</p><p class="production-workload-message" role="status"></p><dl></dl><div class="production-workload-total"><span>Total garments</span><span></span></div>';
+    panel.innerHTML = '<div class="production-workload-heading"><h3 id="production-workload-title" tabindex="-1">Garments in To Print</h3><button type="button" aria-label="Close garment breakdown"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div><p id="production-workload-scope">Full quantities by garment type for orders in To Print.</p><p class="production-workload-message" role="status"></p><dl></dl><div class="production-workload-total"><span>Total printable garments</span><span></span></div>';
     document.body.append(panel);
     const nativePopover = typeof panel.showPopover === 'function';
     const heading = panel.querySelector('h3'), list = panel.querySelector('dl');

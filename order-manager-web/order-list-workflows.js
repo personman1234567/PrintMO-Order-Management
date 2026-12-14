@@ -84,7 +84,6 @@
           }
           if (action === 'ordered') {
             const number = String(args.supplierOrderNumber || '').trim();
-            if (!number) throw new Error('Enter the S&S order number.');
             await deps.blanks.recordExplicitOrdered(jobs.map(job => latest(job.key)), number, () => validate(reviewed));
             // Save recovery before any stage write: never recreate this manifest on retry.
             for (const job of jobs) recoveries.set(job.key, { job, kind: 'ordered', patch: { status: 'blanks', blanksOrdered: 1 } });

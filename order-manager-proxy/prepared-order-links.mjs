@@ -314,7 +314,7 @@ async function checkout(request,env,deps,service,id,document,isQuote=false) {
   return completePreparedCheckout(request,env,deps,service,id,document,body,quote);
 }
 // Shared completion path for validated Prepared and ordinary Studio snapshots.
-export async function completePreparedCheckout(request,env,deps,service,id,document,body,quote,{studioActivity=false}={}) {
+export async function completePreparedCheckout(request,env,deps,service,id,document,body,quote,{studioActivity=false,allowDiscountCodesInCheckout=false}={}) {
   async function publishActivity(progress) {
     if (!studioActivity || !progress.readyAt || !deps.drafts.markStudioCheckoutReady) return;
     const job = deps.drafts.markStudioCheckoutReady(progress.draftId, progress.readyAt)
@@ -344,7 +344,7 @@ export async function completePreparedCheckout(request,env,deps,service,id,docum
   if(!progress?.draftId){
     await requireCheckoutAccess(env,deps);
     const lease=await writeJson(env.R2_BUCKET,key,{state:'pending',startedAt:new Date().toISOString()},existing?{etagMatches:existing.etag}:{etagDoesNotMatch:'*'});if(!lease)fail('CHECKOUT_PENDING','Your checkout is already being prepared. Retry in a moment.',409);
-    const result=checked(await deps.graphql(env,PREPARED_CHECKOUT_CREATE,{input:{...quote.checkoutInput,tags:['pm-prepared-checkout','pm-prepared-'+checkoutId.slice(0,40)],customAttributes:[{key:'_preparedOrderId',value:id},{key:'_preparedConfigId',value:body.snapshotId},{key:'_preparedPricingPolicy',value:PREPARED_BULK_POLICY}]}},'PreparedCheckoutCreate')).draftOrderCreate;
+    const result=checked(await deps.graphql(env,PREPARED_CHECKOUT_CREATE,{input:{...quote.checkoutInput,allowDiscountCodesInCheckout,tags:['pm-prepared-checkout','pm-prepared-'+checkoutId.slice(0,40)],customAttributes:[{key:'_preparedOrderId',value:id},{key:'_preparedConfigId',value:body.snapshotId},{key:'_preparedPricingPolicy',value:PREPARED_BULK_POLICY}]}},'PreparedCheckoutCreate')).draftOrderCreate;
     if(result.userErrors?.length){await writeJson(env.R2_BUCKET,key,{state:'failed'});fail('CHECKOUT_REJECTED',result.userErrors.map(error=>error.message).join(' ').slice(0,500),422);}
     if(!result.draftOrder?.invoiceUrl)fail('CHECKOUT_PENDING','Shopify has not returned the checkout yet. Retry in a moment.',503);
     progress={draftId:result.draftOrder.id,url:result.draftOrder.invoiceUrl,state:'attaching',completedUploads:[],pricingVerified:false};await writeJson(env.R2_BUCKET,key,progress);

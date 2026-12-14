@@ -2,6 +2,7 @@
 export const FULFILLMENT_NAMESPACE = 'printmo_reports';
 export const FULFILLMENT_KEY = 'fulfillment_pricing';
 export const PRINT_TYPES = Object.freeze({
+  breast: { label: 'Breast print', variantId: 'gid://shopify/ProductVariant/46714190135544' },
   chest: { label: 'Chest print', variantId: 'gid://shopify/ProductVariant/46714190168312' },
   'full-front': { label: 'Full front print', variantId: 'gid://shopify/ProductVariant/46714190201080' },
   hat: { label: 'Front hat print', variantId: 'gid://shopify/ProductVariant/46714190463224' }

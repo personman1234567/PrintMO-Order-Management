@@ -73,6 +73,12 @@ Promote a new script only when it is likely to recur, encodes non-obvious reposi
 - registration in `docs/official-docs/retrieval-manifest.json`;
 - an entry in `docs/official-docs/reference/tool-registry.md`.
 
+### File placement and cleanup
+
+- Before creating a file, decide what it adds, whether existing code, tooling, or documentation can serve the purpose, and where the file belongs. Put durable project files in the owning subsystem or documentation section and include them in version control when they add lasting value.
+- Put one-off scripts, scratch files, and verification artifacts in system temp or an existing, appropriate ignored location such as `/tmp/`. Use the owning build's designated output directory for generated files. Remove task-owned artifacts as soon as their purpose ends, even in ignored locations.
+- Before handoff, review `git status --short --untracked-files=all`, the working diff, any staged diff, and the temporary files created for the task. Keep meaningful source, tests, and documentation in the change, and include generated files only when the repository's build or release contract requires them. Preserve preexisting user work.
+
 ## 6. Verification and Definition of Done
 
 Select targeted verification through the route result and `docs/official-docs/reference/test-map.md`.

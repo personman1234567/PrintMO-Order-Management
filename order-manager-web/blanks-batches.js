@@ -82,12 +82,21 @@
       }
     });
     const excludedFulfilled = blanksOrders.length - operationalBlanks.length;
-    const cartCount = operationalBlanks.filter(order => !isOrdered(order)).length;
-    const orderedCount = operationalBlanks.length - cartCount;
+    const displayed = operationalBlanks.filter(order => window.OrderBoardModel?.matchesOrderSource?.(order) !== false);
+    const cartCount = displayed.filter(order => !isOrdered(order)).length;
+    const orderedCount = displayed.length - cartCount;
     const section = document.getElementById('blanks-section');
     if (section) {
       section.dataset.blanksView = activeBlanksView;
       section.dataset.excludedFulfilled = String(excludedFulfilled);
+    }
+    const grid = document.getElementById('col-blanks');
+    if (grid) {
+      const source = window.OrderBoardModel?.sourceFilter?.get() || 'all';
+      if (source === 'all') delete grid.dataset.emptyMessage;
+      else grid.dataset.emptyMessage = activeBlanksView === 'ordered'
+        ? 'No ordered blanks match this source'
+        : 'No orders in S&S cart match this source';
     }
     [
       ['blanks-view-cart', 'cart'],
@@ -110,7 +119,7 @@
     if (ordered) ordered.textContent = String(orderedCount);
     if (suppliesCart) suppliesCart.textContent = String(cartCount);
     if (suppliesOrdered) suppliesOrdered.textContent = String(orderedCount);
-    if (total) total.textContent = String(operationalBlanks.length);
+    if (total) total.textContent = String(displayed.length);
     syncSuppliesLayout();
     window.garmentCosts?.renderBoard();
   }
@@ -267,15 +276,9 @@
       const original = renderStatusColumn;
       renderStatusColumn = function renderFilteredBlanksColumn(status) {
         if (!isShopifyBoard() || status !== 'blanks') return original(status);
-        const fullOrders = allOrders;
-        allOrders = fullOrders.filter(order => {
-          if ((order.status || 'received') !== 'blanks') return true;
-          return activeBlanksView === 'ordered' ? isOrdered(order) : !isOrdered(order);
-        });
         try {
-          return original(status);
+          return original(status, order => (activeBlanksView === 'ordered') === isOrdered(order));
         } finally {
-          allOrders = fullOrders;
           syncBlanksViewUi();
         }
       };
@@ -477,6 +480,10 @@
     options.beforeSave?.();
     const payload = { ...buildBlanksBatchPayload(orders, shelfByOrder), ...options };
     delete payload.beforeSave;
+    if (payload.supplierOrderNumber && reviewModel?.trackableReference) {
+      payload.supplierOrderNumber = reviewModel.trackableReference(payload.supplierOrderNumber);
+      if (!payload.supplierOrderNumber) throw new Error('Enter numeric S&S order numbers separated by commas, or leave blank to link later.');
+    }
     if (options.requireAllOrders && payload.orders.length !== orders.length)
       throw new Error('Every selected order must have supplier garments remaining after shelf claims. Review shelf-covered orders in detail.');
     delete payload.requireAllOrders;
@@ -485,9 +492,10 @@
     const result = await window.api.createBlanksBatch(payload);
     if (result?.batch?.id) {
       batchDetailsById.set(result.batch.id, result.batch);
+      if (result.indexEntry) batchIndex = [result.indexEntry, ...batchIndex.filter(entry => entry.id !== result.batch.id)];
       buildOrderAccounting();
       annotateAccountingCards();
-      // The saved batch is retained privately; do not log customer membership.
+      checkLinkedPurchase(result.batch);
     }
     return result;
   }
@@ -498,7 +506,8 @@
 
   function batchTouchesVisibleOrders(batch, orderNames = visibleOrderNames()) {
     const names = Array.isArray(batch?.orderNames) ? batch.orderNames : [];
-    return names.some(name => orderNames.has(name));
+    return names.some(name => orderNames.has(name))
+      || (batch.orderIds || []).some(id => currentOrders().some(order => order?._gid === id));
   }
 
   async function hydrateAccountingForCurrentOrders(options = {}) {
@@ -519,6 +528,7 @@
       }));
 
       buildOrderAccounting();
+      shipmentChanged();
       annotateAccountingCards();
       window.garmentCosts?.renderDetail();
       renderDetailAccounting(detailAccountingOrderName || currentDetailOrderName());
@@ -582,6 +592,7 @@
         && !accounting.lines.some(line => line.allocationPending);
     });
     document.dispatchEvent(new CustomEvent('printmo:blanks-accounting-updated'));
+    shipmentChanged();
   }
 
   function accountingForOrder(orderName) {
@@ -739,8 +750,10 @@
       const orderName = card.dataset.orderId;
       const accounting = accountingForOrder(orderName);
       upsertAccountingChip(card, accounting);
-      upsertSupplierDeliveryBadge(card, orderName);
-      const order = currentOrders().find(item => item?.name === orderName);
+      const order = currentOrders().find(item => card.dataset.orderKey
+        ? (item?._orderKey || item?._gid || item?.name) === card.dataset.orderKey
+        : item?.name === orderName);
+      upsertSupplierDeliveryBadge(card, order);
       const pending = card.closest('#col-print') && order && !Number(order.printsStatus || 0);
       upsertPrintsPendingBadge(card, pending);
     });
@@ -754,9 +767,227 @@
     });
   }
 
+  function attachPurchaseLookup(input, rows, onSelection = () => {}) {
+    if (!window.api?.lookupSupplierOrder || !input || !reviewModel?.trackableReference) return;
+    const ui = document.createElement('div');
+    ui.className = 'supplier-order-lookup';
+    const lookup = document.createElement('button');
+    lookup.type = 'button';
+    lookup.className = 'manual-add-action manual-add-action-secondary';
+    lookup.textContent = rows ? 'Find matching orders' : 'Look up order';
+    const message = document.createElement('span');
+    message.setAttribute('role', 'status');
+    ui.append(lookup, message);
+    input.closest('label').after(ui);
+    let generation = 0;
+    let suggested = [];
+    const reset = () => {
+      generation++;
+      for (const box of suggested) box.checked = false;
+      if (suggested.length) onSelection();
+      suggested = [];
+      input.setCustomValidity('');
+      message.textContent = '';
+      lookup.disabled = false;
+    };
+    input.addEventListener('input', reset);
+    lookup.onclick = async () => {
+      if (!isShopifyBoard()) return;
+      reset();
+      const number = reviewModel.trackableReference(input.value);
+      if (!number || number.includes(',')) {
+        message.textContent = 'Look up one numeric S&S order number at a time.';
+        input.focus();
+        return;
+      }
+      const token = generation;
+      const current = () => generation === token && ui.isConnected && number === reviewModel.trackableReference(input.value);
+      const options = rows?.() || [];
+      const selected = options.map(row => row.input.checked);
+      lookup.disabled = true;
+      message.textContent = 'Looking up S&S order…';
+      try {
+        const { item } = await window.api.lookupSupplierOrder(number);
+        if (!current()) return;
+        if (!item || item.orderNumber !== number) throw new Error('Invalid supplier response');
+        if (item.testOrder || ['canceled', 'not_found'].includes(item.state)) {
+          message.textContent = item.testOrder ? 'Test order. Enter the actual purchase number.' : supplierStatusLabel(item) + '. Check the order number.';
+          input.setCustomValidity(message.textContent);
+          return;
+        }
+        const invoices = item.invoices || [];
+        const locations = [...new Set(invoices.map(invoice => invoice.warehouse).filter(Boolean))];
+        const description = [supplierStatusLabel(item), item.totalBoxes && `${item.totalBoxes} box${item.totalBoxes === 1 ? '' : 'es'}`,
+          locations.join(', ')].filter(Boolean).join(' · ');
+        const lines = invoices.flatMap(invoice => (invoice.lines || []).map(line =>
+          [invoice.warehouse, line.sku, line.colorName, line.sizeName, line.qtyOrdered && '× ' + line.qtyOrdered].filter(Boolean).join(' · ')));
+        message.textContent = description;
+        if (lines.length) {
+          const details = document.createElement('details');
+          const summary = document.createElement('summary');
+          summary.textContent = item.linesTruncated ? 'View partial S&S item list' : 'View S&S items';
+          details.append(summary);
+          for (const text of lines) {
+            const row = document.createElement('div');
+            row.textContent = text;
+            details.append(row);
+          }
+          message.append(details);
+        }
+        if (!rows) return;
+        const eligible = options.filter(row => row.order?._candidate && row.order._gid && !row.order._historyReadOnly
+          && row.order._capabilities?.supplierBatch !== false && !row.order._synthetic);
+        const ids = reviewModel.suggestedMembers(item, eligible.map(row => orderPayload(row.order)));
+        const matches = eligible.filter(row => ids.includes(row.order._gid));
+        // Recheck shelf claims before proposing a full supplier quantity.
+        let shelfConflict = false;
+        if (matches.length && window.api.getShelfOrder) {
+          for (const { order } of matches) {
+            if (order._provider !== 'shopify') continue;
+            try {
+              const shelf = await window.api.getShelfOrder(order._gid);
+              if (shelf?.needsReview || shelf?.lines?.some(line => line.needsReview || Number(line.claimed) > 0)) {
+                shelfConflict = true;
+                break;
+              }
+            } catch (error) {
+              if (error?.status !== 404) { shelfConflict = true; break; }
+            }
+          }
+        }
+        if (!current()) return;
+        const selectedOther = options.some((row, i) => !row.input.isConnected || row.input.checked !== selected[i] || row.input.checked && !matches.includes(row));
+        if (!matches.length || selectedOther || shelfConflict) {
+          message.append(' Review the customer orders manually. No selections changed.');
+          return;
+        }
+        suggested = matches.filter(row => !row.input.checked).map(row => row.input);
+        for (const box of suggested) box.checked = true;
+        onSelection();
+        message.append(` ${matches.length} suggested by SKU and quantity. Verify the selection before saving.`);
+      } catch {
+        if (current()) message.textContent = 'S&S lookup unavailable. Select the orders manually or try again.';
+      } finally {
+        if (current()) lookup.disabled = false;
+      }
+    };
+    return reset;
+  }
+
+  async function suggestConfirmedPurchase(input, rows, onSelection) {
+    if (!window.api?.getLatestBatchResult || !rows.some(row => row.order.blanksPo?.length)) return;
+    try {
+      const report = await window.api.getLatestBatchResult();
+      if (!input.isConnected || input.value || rows.some(row => row.input.checked)) return;
+      const matching = rows.filter(row => report?.orderResults?.some(result => result.orderId === row.order._gid));
+      const reference = reviewModel.confirmedPurchase(report, matching.map(row => row.order));
+      if (!reference || batchIndex.some(batch => reference.split(',').some(number =>
+        reviewModel.trackableReference(batch.supplierOrderNumber).split(',').includes(number)))) return;
+      input.value = reference;
+      matching.forEach(row => { row.input.checked = true; });
+      input.addEventListener('input', () => {
+        matching.forEach(row => { row.input.checked = false; });
+        onSelection();
+      }, { once: true });
+      onSelection();
+      return true;
+    } catch { /* A saved supplier report is optional. The purchase can still be entered by hand. */ }
+  }
+
+  function shipmentChanged() {
+    document.dispatchEvent(new CustomEvent('printmo:supplier-status-changed'));
+  }
+
+  // A display name is not sufficient evidence of membership in a shipment.
+  function supplierShipmentsForOrder(order) {
+    const id = order?._gid || order?._orderKey;
+    if (!id || !order?._candidate || !isShopifyBoard()) return [];
+    return batchIndex.flatMap(entry => {
+      const detail = batchDetailsById.get(entry.id);
+      const current = detail && detail.updatedAt === entry.updatedAt ? detail : null;
+      const member = current?.orders?.find(row => row.orderId === id);
+      if (entry.orderIds?.length ? !entry.orderIds.includes(id) : !member) return [];
+      let receivedForOrder = null;
+      if (member && current?.manifest) {
+        const lines = current.manifest.flatMap(line => (line.orderLines || [])
+          .filter(part => part.orderId === id)
+          .map(part => ({ total: Number(part.expectedQty), received: line.allocationConfirmed === false ? 0 : Number(part.accountedQty) || 0 })));
+        const total = lines.reduce((sum, line) => sum + line.total, 0);
+        const received = lines.reduce((sum, line) => sum + line.received, 0);
+        if (total > 0 && total === Number(member.garmentCount) && received >= 0 && received <= total)
+          receivedForOrder = { total, received };
+      }
+      const breakdown = receivedForOrder && reviewModel?.garmentShipments?.(entry, current, id);
+      const garmentShipments = breakdown?.total === receivedForOrder?.total && breakdown ? breakdown : null;
+      return [{ ...entry, receivedForOrder, garmentShipments }];
+    });
+  }
+
+  const supplierChecks = new Map();
+  function checkSupplierBatch(id) {
+    if (!id || !window.api?.refreshBlanksBatchSupplierStatus)
+      return Promise.reject(new Error('S&S updates are unavailable.'));
+    if (supplierChecks.has(id)) return supplierChecks.get(id);
+    const reference = batchIndex.find(batch => batch.id === id)?.supplierOrderNumber;
+    const request = (async () => {
+      const data = await window.api.refreshBlanksBatchSupplierStatus(id);
+      const current = batchIndex.find(batch => batch.id === id);
+      if (current && current.supplierOrderNumber !== reference) return;
+      if (!data?.supplierStatus) throw new Error('No current S&S update. Try again later.');
+      if (current) current.supplierStatus = data.supplierStatus;
+      if (activeBatch?.id === id && activeBatch.supplierOrderNumber === reference) {
+        activeBatch.supplierStatus = data.supplierStatus;
+        if (isReceiveOverlayOpen()) renderSupplierStatusPanel();
+      }
+      annotateAccountingCards();
+      document.dispatchEvent(new CustomEvent('printmo:blanks-accounting-updated'));
+      shipmentChanged();
+      if (data.supplierStatus.refreshFailed) throw new Error('S&S could not refresh all shipments. Try again later.');
+      return data.supplierStatus;
+    })().finally(() => supplierChecks.delete(id));
+    supplierChecks.set(id, request);
+    return request;
+  }
+
+  function checkLinkedPurchase(batch) {
+    if (!window.api?.refreshBlanksBatchSupplierStatus || !reviewModel?.trackableReference(batch?.supplierOrderNumber)) return;
+    // Tracking failure must never turn a saved purchase into a retry of the purchase itself.
+    checkSupplierBatch(batch.id).catch(() => {
+      const current = batchIndex.find(entry => entry.id === batch.id);
+      if (!current || current.supplierOrderNumber !== batch.supplierOrderNumber) return;
+      current.supplierStatus = { state: 'unavailable', ...current.supplierStatus, refreshFailed: true };
+      annotateAccountingCards();
+      shipmentChanged();
+    });
+  }
+
+  async function openShipmentBatch(id, order) {
+    if (!isShopifyBoard() || order?._historyReadOnly) return;
+    if (!await openReceiveOverlay() || !isReceiveOverlayOpen()) return;
+    try {
+      const existing = supplierShipmentsForOrder(order);
+      if (id && order && !existing.some(entry => entry.id === id)) {
+        showMoveNotice('This shipment changed. Review the current batch list.');
+        return;
+      }
+      const target = id || (existing.length === 1 && existing[0].id);
+      if (target) {
+        await openBatchFromList(target);
+        if (!activeBatch?.supplierOrderNumber) document.getElementById('blanks-receive-reference-number')?.focus();
+      } else if (order?._gid && !existing.length) {
+        if (outsideOrderCandidates().some(candidate => candidate._gid === order._gid)) openOutsideOrderForm(order._gid);
+        else showMoveNotice('Review existing batch membership before linking this order.');
+      }
+    } catch {
+      showMoveNotice('Unable to open this shipment. Refresh the batch list and try again.');
+    }
+  }
+
   function supplierStatusLabel(status, missing) {
+    if (status?.refreshFailed && !status.observedAt) return 'Update unavailable';
     const labels = {
-      pending: 'Checking S&S', processing: 'Preparing at S&S', in_transit: 'In transit',
+      pending: 'Awaiting first check', unavailable: 'Update unavailable', unknown: 'Status unknown', unconfirmed: 'Box unconfirmed',
+      picked_up: missing ? 'Picked up · check in' : 'Picked up', processing: 'Preparing at S&S', in_transit: 'In transit',
       out_for_delivery: 'Out for delivery', partially_delivered: 'Partly delivered',
       delivered: missing ? 'Delivered · check in' : 'Delivered',
       pickup_ready: 'Ready for pickup', exception: 'Delivery exception',
@@ -766,25 +997,28 @@
   }
 
   // Presentation reads the same supplier cache as the board. No fetch or write.
-  function supplierSummaryForOrder(orderName) {
-    const matches = batchIndex.filter(batch => (batch.orderNames || []).includes(orderName) && batch.supplierStatus);
+  function supplierSummaryForOrder(orderName, order) {
+    const matches = order ? supplierShipmentsForOrder(order).filter(batch => batch.supplierStatus)
+      : batchIndex.filter(batch => (batch.orderNames || []).includes(orderName) && batch.supplierStatus);
     if (!matches.length) return null;
+    const stateFor = batch => batch.garmentShipments?.state || batch.supplierStatus.state;
+    const label = batch => supplierStatusLabel({ ...batch.supplierStatus, state: stateFor(batch) }, batch.receivedForOrder
+      ? batch.receivedForOrder.received < batch.receivedForOrder.total : Number(batch.missingGarments) > 0);
     if (matches.length > 1) {
-      const labels = [...new Set(matches.map(batch => supplierStatusLabel(batch.supplierStatus, Number(batch.missingGarments) > 0)).filter(Boolean))];
+      const labels = [...new Set(matches.map(label).filter(Boolean))];
       return { label: `${matches.length} S&S batches · ${labels.join(' / ')}`, multiple: true,
-        stale: matches.some(batch => batch.supplierStatus.observedAt && Date.now() - Date.parse(batch.supplierStatus.observedAt) > 30 * 60 * 1000) };
+        stale: matches.some(batch => batch.supplierStatus.refreshFailed || batch.supplierStatus.observedAt && Date.now() - Date.parse(batch.supplierStatus.observedAt) > 30 * 60 * 1000) };
     }
     const batch = matches[0];
     const observedAt = batch.supplierStatus.observedAt;
-    return { label: supplierStatusLabel(batch.supplierStatus, Number(batch.missingGarments) > 0),
-      state: batch.supplierStatus.state, observedAt,
-      stale: Boolean(observedAt && Date.now() - Date.parse(observedAt) > 30 * 60 * 1000) };
+    return { label: label(batch),
+      state: stateFor(batch), observedAt,
+      stale: Boolean(batch.supplierStatus.refreshFailed || observedAt && Date.now() - Date.parse(observedAt) > 30 * 60 * 1000) };
   }
 
-  function upsertSupplierDeliveryBadge(card, orderName) {
-    const matches = batchIndex.filter(batch => (batch.orderNames || []).includes(orderName) && batch.supplierStatus);
-    const batch = matches.length === 1 ? matches[0] : null;
-    const label = supplierStatusLabel(batch?.supplierStatus, Number(batch?.missingGarments) > 0);
+  function upsertSupplierDeliveryBadge(card, order) {
+    const summary = order && supplierSummaryForOrder(order.name, order);
+    const label = summary?.label;
     let badge = card.querySelector('.blanks-supplier-delivery');
     if (!label) { badge?.remove(); return; }
     if (!badge) {
@@ -792,10 +1026,10 @@
       badge.className = 'blanks-supplier-delivery';
       (card.querySelector('.production-card-statuses') || card.querySelector('.card-body') || card).appendChild(badge);
     }
-    const stale = batch.supplierStatus.observedAt && Date.now() - Date.parse(batch.supplierStatus.observedAt) > 30 * 60 * 1000;
+    const stale = summary.stale;
     badge.textContent = `S&S: ${label}${stale ? ' · check overdue' : ''}`;
-    badge.dataset.state = batch.supplierStatus.state || 'pending';
-    const checked = batch.supplierStatus.observedAt;
+    badge.dataset.state = summary.state || 'pending';
+    const checked = summary.observedAt;
     badge.title = checked ? `Checked ${new Date(checked).toLocaleString()}. Carrier delivery does not confirm garment check-in.` : 'Awaiting the next S&S status check';
   }
 
@@ -1482,7 +1716,7 @@
           <button id="blanks-receive-save" class="manual-add-action blanks-receive-save hidden" type="button" disabled>Save Receiving</button>
         </div>
         <section id="blanks-receive-lookup" class="blanks-receive-lookup" aria-label="Find a shipment">
-          <label for="blanks-receive-search">Find by S&amp;S order number, PO, or tracking</label>
+          <label for="blanks-receive-search">Find by S&amp;S order, invoice, PO or tracking number</label>
           <input id="blanks-receive-search" type="search" autocomplete="off" placeholder="Enter shipment number">
           <label class="blanks-receive-attention-toggle"><input id="blanks-receive-attention-only" type="checkbox"> <span id="blanks-receive-attention-label">Needs receiving attention</span></label>
           <span id="blanks-receive-results" role="status" aria-live="polite"></span>
@@ -1600,10 +1834,15 @@
     });
 
     document.body.appendChild(overlay);
+    attachPurchaseLookup(overlay.querySelector('#blanks-receive-create-number'), () =>
+      Array.from(overlay.querySelectorAll('#blanks-receive-create-options input[data-order-index]'),
+        input => ({ input, order: outsideOrderSelection[Number(input.dataset.orderIndex)] })));
+    attachPurchaseLookup(overlay.querySelector('#blanks-receive-reference-number'));
   }
 
   function isReceiveOverlayOpen() {
-    return !document.getElementById('blanks-receive-overlay')?.classList.contains('hidden');
+    const overlay = document.getElementById('blanks-receive-overlay');
+    return Boolean(overlay && !overlay.classList.contains('hidden'));
   }
 
   function outsideOrderCandidates() {
@@ -1618,10 +1857,15 @@
 
   function closeOutsideOrderForm() {
     document.getElementById('blanks-receive-create-panel').hidden = true;
+    const input = document.getElementById('blanks-receive-create-number');
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    document.getElementById('blanks-receive-create-message').textContent = '';
+    for (const field of ['label', 'po', 'tracking']) document.getElementById('blanks-receive-create-' + field).value = '';
     outsideOrderSelection = [];
   }
 
-  function openOutsideOrderForm() {
+  function openOutsideOrderForm(preselectedId = '') {
     document.getElementById('blanks-receive-create-date').value = window.materialBatchUi?.today() || new Date().toISOString().slice(0,10);
     closeOrderPicker({ focus: false });
     const panel = document.getElementById('blanks-receive-create-panel');
@@ -1635,6 +1879,7 @@
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.dataset.orderIndex = String(index);
+      checkbox.checked = Boolean(preselectedId && order._gid === preselectedId);
       const name = document.createElement('span');
       name.textContent = `${order.name} · ${order.status === 'blanks' ? 'Supplies' : 'On board'}`;
       label.append(checkbox, name);
@@ -1650,10 +1895,12 @@
   }
 
   async function createOutsideOrder() {
-    const number = document.getElementById('blanks-receive-create-number')?.value.trim();
+    const input = document.getElementById('blanks-receive-create-number');
+    if (!input.reportValidity()) return;
+    const number = reviewModel.trackableReference(input.value);
     const message = document.getElementById('blanks-receive-create-message');
     const button = document.getElementById('blanks-receive-create-confirm');
-    const current = currentOrders();
+    const current = outsideOrderCandidates();
     const checked = Array.from(document.querySelectorAll('#blanks-receive-create-options input:checked'));
     const selected = checked
       .map(input => outsideOrderSelection[Number(input.dataset.orderIndex)])
@@ -1661,7 +1908,7 @@
         ? order?._gid === snapshot._gid : order?.name === snapshot?.name))
       .filter(Boolean);
     if (!number || !checked.length) {
-      message.textContent = 'Enter the S&S order number and select at least one customer order.';
+      message.textContent = 'Enter numeric S&S order numbers separated by commas and select at least one customer order.';
       return;
     }
     if (selected.length !== checked.length) {
@@ -1672,7 +1919,7 @@
     message.textContent = 'Saving receiving record…';
     try {
       const result = await saveBatchForOrders(selected, {
-        source: 'outside-order',
+        source: 'outside-order', requireAllOrders: true,
         label: document.getElementById('blanks-receive-create-label').value.trim(),
         orderedDate: document.getElementById('blanks-receive-create-date').value,
         supplierOrderNumber: number,
@@ -1703,7 +1950,15 @@
 
   async function saveBatchReference() {
     if (!activeBatch?.id) return;
+    const referenceInput = document.getElementById('blanks-receive-reference-number');
+    if (!referenceInput.reportValidity()) return;
     const message = document.getElementById('blanks-receive-reference-message');
+    const raw = referenceInput.value.trim();
+    if (raw !== activeBatch.supplierOrderNumber && !reviewModel.trackableReference(raw)) {
+      message.textContent = 'Enter numeric S&S order numbers separated by commas.';
+      referenceInput.focus();
+      return;
+    }
     const button = document.getElementById('blanks-receive-reference-save');
     button.disabled = true;
     message.textContent = 'Saving…';
@@ -1712,7 +1967,7 @@
         label: document.getElementById('blanks-receive-reference-label').value.trim(),
         orderedDate: document.getElementById('blanks-receive-reference-date').value,
         expectedUpdatedAt: activeBatch.updatedAt,
-        supplierOrderNumber: document.getElementById('blanks-receive-reference-number').value.trim(),
+        supplierOrderNumber: reviewModel.trackableReference(referenceInput.value) || referenceInput.value.trim(),
         purchaseOrderNumber: document.getElementById('blanks-receive-reference-po').value.trim(),
         trackingNumber: document.getElementById('blanks-receive-reference-tracking').value.trim()
       });
@@ -1725,6 +1980,7 @@
       activeBatch.supplierStatus = batchIndex.find(batch => batch.id === activeBatch.id)?.supplierStatus || null;
       renderSupplierStatusPanel();
       message.textContent = 'Saved';
+      checkLinkedPurchase(activeBatch);
       setHeaderMode('detail');
     } catch (error) {
       message.textContent = `Could not save reference. ${error?.message || error}`;
@@ -1741,20 +1997,23 @@
     document.body.classList.add('blanks-receive-open', 'manual-add-open');
     try {
       await loadBatchIndex();
-      showBatchList();
+      await showBatchList();
       if (!receiveStatusPollTimer) receiveStatusPollTimer = window.setInterval(pollVisibleSupplierStatuses, 60000);
     } catch (error) {
       console.error('Unable to load blanks batches', error);
       alert(`Could not load batches: ${error?.message || error}`);
+      return false;
     }
     requestAnimationFrame(() => {
-      overlay?.querySelector('#blanks-receive-close')?.focus();
+      if (!overlay?.contains(document.activeElement)) overlay?.querySelector('#blanks-receive-close')?.focus();
     });
+    return true;
   }
 
   async function closeReceiveOverlay() {
     if (!(await saveDraftBeforeNavigation())) return;
     closeOrderPicker({ focus: false });
+    closeOutsideOrderForm();
     if (receiveStatusPollTimer) window.clearInterval(receiveStatusPollTimer);
     receiveStatusPollTimer = null;
     document.getElementById('blanks-receive-overlay')?.classList.add('hidden');
@@ -1803,10 +2062,9 @@
     const button = panel?.querySelector('[data-check-ss-status]');
     if (button) { button.disabled = true; button.textContent = 'Checking S&S…'; }
     try {
-      await window.api.refreshBlanksBatchSupplierStatus(activeBatch.id);
-      await loadBatchIndex();
-      await loadBatch(activeBatch.id);
-      renderBatchDetail();
+      const id = activeBatch.id;
+      await checkSupplierBatch(id);
+      if (activeBatch?.id !== id) return;
       const message = document.querySelector('#blanks-receive-supplier-status [data-ss-message]');
       if (message) message.textContent = 'Latest S&S check shown.';
       annotateAccountingCards();
@@ -1825,7 +2083,18 @@
       return;
     }
     const data = await window.api.listBlanksBatches();
-    batchIndex = Array.isArray(data?.batches) ? data.batches : [];
+    const previous = new Map(batchIndex.map(batch => [batch.id, batch]));
+    batchIndex = (Array.isArray(data?.batches) ? data.batches : []).map(batch => {
+      const prior = previous.get(batch.id);
+      // An index request begun before a manual check must not erase that newer observation.
+      if (prior?.supplierOrderNumber === batch.supplierOrderNumber && prior?.supplierStatus?.observedAt
+        && !batch.supplierStatus?.refreshFailed && prior.supplierStatus.observedAt > (batch.supplierStatus?.observedAt || ''))
+        return { ...batch, supplierStatus: prior.supplierStatus };
+      return batch;
+    });
+    const ids = new Set(batchIndex.map(entry => entry.id));
+    for (const id of batchDetailsById.keys()) if (!ids.has(id)) batchDetailsById.delete(id);
+    shipmentChanged();
     document.dispatchEvent(new CustomEvent('printmo:blanks-accounting-updated'));
   }
 
@@ -1905,7 +2174,9 @@
     const attentionCount = batchIndex.filter(batch => reviewModel.attentionReasons(batch).length).length;
     document.getElementById('blanks-receive-attention-label').textContent = `Needs receiving attention (${attentionCount})`;
     const filtered = batchIndex.filter(batch => (!receiveAttentionOnly || reviewModel.attentionReasons(batch).length)
-      && [batch.supplierOrderNumber, batch.purchaseOrderNumber, batch.trackingNumber, batch.label, batch.id]
+      && [batch.supplierOrderNumber, batch.purchaseOrderNumber, batch.trackingNumber, batch.label, batch.id,
+        ...(batch.supplierStatus?.items || []).flatMap(item => [...(item?.invoices || []), ...(item?.boxes || [])]
+          .flatMap(row => [row.invoiceNumber, row.trackingNumber]))]
         .some(value => String(value || '').toLowerCase().includes(receiveSearch)));
     document.getElementById('blanks-receive-results').textContent = `${filtered.length} of ${batchIndex.length} shipments shown · Totals above cover all shipments`;
     const hasBatches = filtered.length > 0;
@@ -1982,7 +2253,9 @@
       metadataBaseline = { label: nameInput.value, orderedDate: dateInput.value };
     }
     metadataBatchId = activeBatch.id;
-    document.getElementById('blanks-receive-reference-number').value = activeBatch.supplierOrderNumber || '';
+    const referenceInput = document.getElementById('blanks-receive-reference-number');
+    referenceInput.value = activeBatch.supplierOrderNumber || '';
+    referenceInput.dispatchEvent(new Event('input'));
     document.getElementById('blanks-receive-reference-po').value = activeBatch.purchaseOrderNumber || '';
     document.getElementById('blanks-receive-reference-tracking').value = activeBatch.trackingNumber || '';
     renderSupplierStatusPanel();
@@ -2001,7 +2274,7 @@
     panel.hidden = !hasNumber;
     if (!hasNumber) return;
     const status = activeBatch.supplierStatus;
-    const trackable = activeBatch.supplierOrderNumber.split(',').map(value => value.trim()).every(value => /^\d{5,12}$/.test(value));
+    const trackable = Boolean(reviewModel.trackableReference(activeBatch.supplierOrderNumber));
     const missing = Number(activeBatch.totals?.missingGarments) > 0;
     const checked = status?.observedAt ? new Date(status.observedAt) : null;
     const stale = checked && Date.now() - checked.getTime() > 30 * 60 * 1000;
@@ -2011,11 +2284,14 @@
         <div><strong>S&amp;S delivery</strong><span>${escapeHtml(supplierStatusLabel(status, missing) || 'Waiting for first status check')}</span></div>
         ${trackable ? '<button class="manual-add-action manual-add-action-secondary" type="button" data-check-ss-status>Check S&amp;S now</button>' : ''}
       </div>
-      <p>${!trackable ? 'Enter the numeric S&amp;S order number to enable automatic status updates.' : checked ? `${stale ? 'Last checked' : 'Checked'} ${escapeHtml(checked.toLocaleString())}` : 'Order Manager checks linked S&amp;S orders automatically every few minutes.'} Carrier delivery does not check garments in.</p>
+      <p>${status?.refreshFailed ? 'S&amp;S update failed. Try again. ' : ''}${!trackable ? 'Enter the numeric S&amp;S order number to enable automatic status updates.' : checked ? `${stale ? 'Last checked' : 'Checked'} ${escapeHtml(checked.toLocaleString())}` : 'Order Manager checks linked S&amp;S orders automatically every few minutes.'} Carrier delivery does not check garments in.</p>
       ${items.map(item => `<div class="blanks-supplier-status-item">
         <strong>Order ${escapeHtml(item.orderNumber)}</strong>
         <span>${escapeHtml(supplierStatusLabel(item, missing))}${item.totalBoxes > 1 ? ` · ${Number(item.deliveredBoxes)}/${Number(item.totalBoxes)} boxes delivered` : ''}</span>
-        ${(item.boxes || []).map(box => `<small>${escapeHtml(box.carrier || 'Carrier')} ${escapeHtml(box.trackingNumber)}${box.boxNumber ? ` · Box ${escapeHtml(box.boxNumber)}` : ''} · ${escapeHtml(box.deliveredAt ? 'Delivered' : box.checkpoint || 'In transit')}</small>`).join('')}
+        ${(item.invoices || []).map(invoice => `<small>${escapeHtml([invoice.warehouse, invoice.invoiceNumber && 'Invoice #' + invoice.invoiceNumber,
+          supplierStatusLabel(invoice), invoice.expectedDeliveryDate && !['delivered','canceled','picked_up','pickup_ready'].includes(invoice.state) && 'ETA ' + invoice.expectedDeliveryDate.slice(0, 10)].filter(Boolean).join(' · '))}</small>`).join('')}
+        ${(item.boxes || []).map(box => `<small>${escapeHtml([box.warehouse, box.carrier, box.trackingNumber,
+          box.boxNumber && 'Box ' + box.boxNumber, box.deliveredAt ? 'Delivered' : box.checkpoint, box.checkpointLocation].filter(Boolean).join(' · '))}</small>`).join('')}
       </div>`).join('')}
       <span data-ss-message class="blanks-receive-order-picker-message" role="status"></span>
     `;
@@ -2439,11 +2715,11 @@
     const missing = (batch.manifest || []).reduce((sum,line)=>sum+Math.max(0,Number(line.expectedQty)-Number(line.receivedQty||0)),0);
     if (!window.confirm(batch.label + '\nOrdered ' + (batch.orderedDate || batch.createdAt.slice(0,10)) +
       '\n' + missing + ' remaining garments · ' + batch.orders.length + ' customer orders\n\n' +
-      batch.orders.map(order=>order.name).join(', ') + '\n\nConfirm all remaining garments are counted, usable and each listed order receives its full quantities. For a partial delivery, Cancel and enter received quantities.')) return;
+      batch.orders.map(order=>order.name).join(', ') + '\n\nConfirm all remaining garments are counted, usable and each listed order receives its full quantities. For a partial delivery, Cancel and enter received quantities.\n\nPaid orders with all garments and prints in hand and no holds move to To Print. Other orders stay for review.')) return;
     const controls = Array.from(document.querySelectorAll('#blanks-receive-overlay button, #blanks-receive-overlay input')).map(control=>[control,control.disabled]);
     allocationSaveBusy = true; controls.forEach(([control])=>control.disabled=true);
     try {
-      const result = await window.api.receiveFullBlanksBatch(batch.id, batch.updatedAt);
+      const result = await window.api.receiveFullBlanksBatch(batch.id, batch.updatedAt, true);
       if (result?.batch?.id !== batch.id) throw new Error('Receipt could not be confirmed. Refresh before retrying.');
       activeBatch = result.batch; batchDetailsById.set(batch.id,activeBatch);
       captureNewlyComplete(batch,activeBatch);
@@ -2451,7 +2727,10 @@
       buildOrderAccounting(); annotateAccountingCards();
       await loadBatchIndex(); renderBatchDetail();
       const unresolved = (result.receiptResults || []).filter(item=>item.outcome !== 'in-hand');
-      showMoveNotice(unresolved.length ? 'Receipt and allocations saved. Readiness still needs review for: ' + unresolved.map(item=>item.name).join(', ') + '. Refresh and retry after review.' : 'Garments marked In hand. Review complete orders separately before moving to production.', 'info');
+      const moved = (result.receiptResults || []).filter(item => item.movedToPrint).length;
+      showMoveNotice((moved ? `${moved} moved to To Print. ` : '') + (unresolved.length
+        ? 'Receipt saved. Review garment readiness for ' + unresolved.map(item=>item.name).join(', ') + '.'
+        : 'Garments marked In hand.'), 'info');
       try { await window.refreshOrderManagerNow?.(); renderBatchDetail(); } catch { /* Saved receipt remains recoverable in this batch. */ }
     } catch(error) { showMoveNotice('Receipt not fully confirmed. Refresh this batch before retrying. ' + error.message); }
     finally { allocationSaveBusy=false; controls.forEach(([control,disabled])=>{if(control.isConnected)control.disabled=disabled;}); syncAllocationReview(); }
@@ -2742,8 +3021,9 @@
         return;
       }
 
+      const includesHidden = cartOrders.some(order => window.OrderBoardModel?.matchesOrderSource?.(order) === false);
       const choice = await window.materialBatchUi.pick({ kind: 'apparel', orders: cartOrders,
-        requireSupplier: true, title: 'Mark apparel Ordered · save batch' });
+        showSupplier: true, title: includesHidden ? 'Mark apparel Ordered · all sources' : 'Mark apparel Ordered · save batch' });
       if (!choice || !isShopifyBoard()) return;
       const selectedOrders = choice.orders;
       const orderNames = selectedOrders.map(order => order.name).filter(Boolean);
@@ -2752,15 +3032,27 @@
       button.textContent = `Marking ${orderNames.length} ordered...`;
       let manifestSaved = false;
       try {
-        const saved = await saveBatchForOrders(selectedOrders, { supplierOrderNumber: choice.supplierOrderNumber, label: choice.label, orderedDate: choice.orderedDate });
-        if (!saved?.batch) throw new Error('These orders have no supplier garments to receive.');
-        manifestSaved = true;
-        const moved = await applyBatchAwareOrderMove(orderNames, 'blanks', { blanksOrdered: 1 });
-        if (!moved) throw new Error('The receiving record was saved, but some cards were not marked ordered.');
-        window.setActiveBlanksView?.('ordered');
+        assertReceivingNames(selectedOrders);
+        const patch = { status: 'blanks', blanksOrdered: 1 };
+        window.setActiveBlanksView?.('ordered', { render: false });
+        await applyOptimisticOrderUpdate(orderNames, patch, async names => {
+          const saved = await saveBatchForOrders(selectedOrders, {
+            supplierOrderNumber: choice.supplierOrderNumber,
+            label: choice.label,
+            orderedDate: choice.orderedDate,
+            requireAllOrders: true
+          });
+          if (!saved?.batch) throw new Error('These orders have no supplier garments to receive.');
+          manifestSaved = true;
+          await persistOrderMove(names, 'blanks', patch);
+        });
       } catch (error) {
         console.error('Unable to mark In S&S Cart orders as ordered', error);
-        showMoveNotice(`${manifestSaved ? 'Receiving record saved, but cards could not all be marked ordered.' : 'Could not save the receiving record.'} ${error?.message || error}`);
+        if (activeBlanksView === 'ordered') window.setActiveBlanksView?.('cart');
+        const message = manifestSaved
+          ? 'Receiving record saved. Move any remaining cards from Cart to Ordered.'
+          : 'Could not confirm the receiving record. Check Receive Batches before retrying.';
+        showMoveNotice(message + (error?.message ? " " + error.message : ""));
       } finally {
         markOrderedInFlight = false;
         button.disabled = false;
@@ -2776,7 +3068,8 @@
     openReceiveOverlay,
     hydrateAccounting: hydrateAccountingForCurrentOrders,
     accountingForOrder,
-    supplierSummaryForOrder,
+    supplierSummaryForOrder, supplierShipmentsForOrder, supplierStatusLabel, checkSupplierBatch, openShipmentBatch,
+    attachPurchaseLookup, suggestConfirmedPurchase,
     costSnapshotForOrder(order) {
       for (const batch of batchDetailsById.values()) {
         const match = (batch.orders || []).find(entry => entry.orderId

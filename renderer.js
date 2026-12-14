@@ -461,18 +461,22 @@ function syncProductionWorkloadUi() {
   const available = loadState === 'ready' && !incomplete;
   const workload = available ? window.OrderBoardModel.productionWorkload(orders, {
     isGarmentItem, garmentType: window.OrderGarmentSummary?.garmentType
-  }) : { total: null, types: [] };
+  }) : { total: null, remaining: null, types: [] };
   const nextSnapshot = Object.freeze({ available, loading: loadState === 'loading' || !loadState, ...workload });
   const changed = JSON.stringify(nextSnapshot) !== JSON.stringify(productionWorkloadSnapshot);
   productionWorkloadSnapshot = nextSnapshot;
-  const text = available ? workload.total.toLocaleString('en-US') : '—';
+  const text = available ? workload.remaining.toLocaleString('en-US') : '—';
   if (count.textContent !== text) count.textContent = text;
+  const source = window.OrderBoardModel.sourceFilter?.get() || 'all';
+  const label = metric.querySelector?.('.production-workload-value span');
+  if (label) label.textContent = source === 'all' ? 'garments left' : 'garments left · all sources';
   metric.title = available
-    ? 'Full garment quantities across all To Print orders. Printed progress does not reduce this total. Show garment types.'
+    ? 'Printable garments remaining across all To Print orders. Show full quantities by garment type.'
     : loadState === 'loading' || !loadState
       ? 'Loading the total garments left across all To Print orders.'
       : 'The garment total is unavailable until complete order data can be loaded. Refresh orders to retry.';
-  trigger?.setAttribute('aria-label', available ? `${text} garments left. Show garment types` : `${metric.title} Show garment types`);
+  const scope = source === 'all' ? '' : ' across all sources';
+  trigger?.setAttribute('aria-label', available ? `${text} garments left${scope}. Show garment types` : `${metric.title} Show garment types`);
   if (changed && typeof window.CustomEvent === 'function') {
     document.dispatchEvent(new window.CustomEvent('printmo:production-workload-updated'));
   }
@@ -488,10 +492,13 @@ function syncPrintViewUi() {
   if (deliveryControls) deliveryControls.hidden = !isShopifyBoardView();
   const deliverySelect = document.getElementById('production-delivery-filter');
   if (deliverySelect) deliverySelect.value = activePrintDelivery;
-  const matchesDelivery = order => window.OrderBoardModel.matchesDelivery(order, activePrintDelivery);
+  const model = window.OrderBoardModel;
+  const source = (isShopifyBoardView() && model?.sourceFilter?.get()) || 'all';
+  const matchesFilters = order => model.matchesOrderSource?.(order, source) !== false
+    && model.matchesDelivery(order, activePrintDelivery);
   const counts = {
-    toPrint: visibleShopifyPrintOrders('toPrint').filter(matchesDelivery).length,
-    printed: visibleShopifyPrintOrders('printed').filter(matchesDelivery).length
+    toPrint: visibleShopifyPrintOrders('toPrint').filter(matchesFilters).length,
+    printed: visibleShopifyPrintOrders('printed').filter(matchesFilters).length
   };
 
   PRINT_VIEWS.forEach(view => {
@@ -513,7 +520,10 @@ function syncPrintViewUi() {
   container.dataset.emptyMessage = activePrintView === 'printed'
     ? 'No printed orders awaiting handoff'
     : 'No orders waiting to be printed';
-  if (activePrintDelivery !== 'all') container.dataset.emptyMessage = activePrintView === 'printed'
+  if (source !== 'all') container.dataset.emptyMessage = activePrintView === 'printed'
+    ? 'No printed orders match these filters'
+    : 'No To Print orders match these filters';
+  else if (activePrintDelivery !== 'all') container.dataset.emptyMessage = activePrintView === 'printed'
     ? 'No printed orders match this delivery filter'
     : 'No To Print orders match this delivery filter';
 }
@@ -778,26 +788,31 @@ function renderCardTargetDate(card, order) {
   if (badge.parentNode !== region) region.append(badge);
 }
 
-/**
- * Render one status column from the cached allOrders array.
- * @param {string} status - Queue status represented by the target column.
- */
 function orderIsVisibleOnOperationalBoard(order) {
   if (!order?._candidate) return true;
   const fulfillment = String(order.displayFulfillmentStatus || '').trim().toUpperCase();
   return fulfillment !== 'FULFILLED';
 }
 
-function renderStatusColumn(status) {
+/**
+ * Render one status column from the cached allOrders array.
+ * @param {string} status - Queue status represented by the target column.
+ * @param {(order: object) => boolean} matchesView - Optional local stage filter.
+ */
+function renderStatusColumn(status, matchesView = () => true) {
   const config = STATUS_COLUMN_CONFIG[status];
   if (!config) return;
 
   const container = document.getElementById(config.containerId);
   if (!container) return;
 
+  const model = window.OrderBoardModel;
+  const source = (isShopifyBoardView() && model?.sourceFilter?.get()) || 'all';
+  const matchesSource = order => model?.matchesOrderSource?.(order, source) !== false;
   const orders = allOrders.filter(order => {
     if (!orderIsVisibleOnOperationalBoard(order)) return false;
     if ((order.status || 'received') !== status) return false;
+    if (!matchesView(order) || !matchesSource(order)) return false;
     if (status !== 'print' || !order._candidate) return true;
     if (window.productionPlanner?.matchesOrder && !window.productionPlanner.matchesOrder(order)) return false;
     if (printViewForOrder(order) !== activePrintView) return false;
@@ -805,10 +820,14 @@ function renderStatusColumn(status) {
     return order.productionStage === 'completed'
       || String(order.displayFulfillmentStatus || '').toUpperCase() !== 'FULFILLED';
   });
+  // A bundle action includes every member, even when only one source is visible.
+  const splitBundles = source === 'all' ? new Set() : new Set(
+    allOrders.filter(order => order.bundle && !matchesSource(order)).map(order => order.bundle)
+  );
   const groups = {};
   const singles = [];
   orders.forEach(order => {
-    if (order.bundle) {
+    if (order.bundle && !splitBundles.has(order.bundle)) {
       if (!groups[order.bundle]) groups[order.bundle] = [];
       groups[order.bundle].push(order);
     } else {
@@ -2819,6 +2838,7 @@ function consolidateLineItemsForDisplay(items = []) {
 
 function openDetail(o) {
   if (window.ProductionArtworkWorkspace?.canLeave(o) === false) return false;
+  activeProgressEditor?.close();
   resetManualMockupPaste();
   const historyReadOnly = Boolean(o?._historyReadOnly);
   detailOrder = o;
@@ -2901,6 +2921,7 @@ function openDetail(o) {
   }
 
   // progress
+  const canEditProgress = !historyReadOnly && o._capabilities?.productionWrite !== false;
   const totalApparel = printablePieceTotal(o);
   o.totalApparel = totalApparel;
   if (typeof o.progress !== 'number') o.progress = 0;
@@ -2908,11 +2929,15 @@ function openDetail(o) {
   const progressBar = document.getElementById('progress-bar');
   const updateProgressUI = () => {
     const currentTotal = Math.max(0, Number(o.totalApparel) || 0);
-    progressText.textContent = `${o.progress} / ${currentTotal} pieces printed`;
-    const pct = currentTotal ? Math.min(100, (o.progress / currentTotal) * 100) : 0;
+    const state = getPrintProgressSaveState(o);
+    const count = state?.saving ? state.desiredProgress : o.progress;
+    progressText.textContent = `${count} / ${currentTotal} pieces printed`;
+    const pct = currentTotal ? Math.min(100, (count / currentTotal) * 100) : 0;
     progressBar.style.width = pct + '%';
-    progressPlusOne.disabled = historyReadOnly || o._eligibilityMutationPending || currentTotal === 0 || o.progress >= currentTotal;
-    document.getElementById('progress-custom').disabled = historyReadOnly || Boolean(o._eligibilityMutationPending);
+    const nextFrom = state?.retryAttempt ? state.desiredProgress : count;
+    progressPlusOne.disabled = !canEditProgress || currentTotal === 0 || nextFrom >= currentTotal;
+    document.getElementById('progress-custom').disabled = !canEditProgress;
+    syncPrintProgressFeedback(o);
   };
   const progressPlusOne = document.getElementById('progress-plus1');
   o._updateProgressUI = updateProgressUI;
@@ -2920,8 +2945,11 @@ function openDetail(o) {
   renderPrintableItemControls(o);
   progressPlusOne.onclick = async () => {
     const currentTotal = Math.max(0, Number(o.totalApparel) || 0);
-    if (o.progress >= currentTotal) return false;
-    return saveProductionProgress(o, o.progress + 1, updateProgressUI);
+    const state = getPrintProgressSaveState(o);
+    if (state?.error?.requiresReview) return openProgressModal(o, updateProgressUI);
+    const count = state?.saving || state?.retryAttempt ? state.desiredProgress : o.progress;
+    if (count >= currentTotal) return false;
+    return saveProductionProgress(o, count + 1, updateProgressUI, { mode: 'increment' });
   };
   document.getElementById('progress-custom').onclick = () => openProgressModal(o, updateProgressUI);
 
@@ -3088,6 +3116,8 @@ function openDetail(o) {
 
 function closeDetail() {
   if (window.ProductionArtworkWorkspace?.canLeave(null) === false) return false;
+  activeProgressEditor?.close();
+  detailOrder = null;
   resetManualMockupPaste();
   window.ProductionArtworkWorkspace?.close();
   const overlay = document.getElementById('detail-overlay');
@@ -3333,7 +3363,10 @@ function openViewNotesModal(order) {
   overlay.classList.remove('hidden');
 }
 
+let activeProgressEditor = null;
+
 function openProgressModal(order, updateFn) {
+  activeProgressEditor?.close();
   const overlay = document.getElementById('progress-overlay');
   const input = document.getElementById('progress-input');
   const confirmBtn = document.getElementById('progress-confirm');
@@ -3343,43 +3376,36 @@ function openProgressModal(order, updateFn) {
   const completeBtn = document.getElementById('progress-complete');
   const summary = document.getElementById('progress-modal-summary');
   const validation = document.getElementById('progress-validation');
-  const total = Math.max(0, Number(order.totalApparel) || 0);
+  const pending = getPrintProgressSaveState(order);
+  const initialCount = pending?.confirmedProgress ?? order.progress;
+  const editor = { order, close, renderStatus };
 
-  input.value = order.progress;
-  input.max = String(total);
-  summary.textContent = `${order.progress} of ${total} pieces currently printed`;
-  completeBtn.textContent = total ? `Mark all ${total} printed` : 'No printable pieces selected';
-  completeBtn.disabled = total === 0;
-  validation.textContent = '';
+  function printTotal() {
+    return Math.max(0, Number(order.totalApparel) || 0);
+  }
 
-  const setControlsDisabled = disabled => {
-    input.disabled = disabled;
-    confirmBtn.disabled = disabled;
-    decrementBtn.disabled = disabled;
-    incrementBtn.disabled = disabled;
-    completeBtn.disabled = disabled || total === 0;
-  };
+  function syncTotal() {
+    const total = printTotal();
+    input.max = String(total);
+    completeBtn.textContent = total ? `Mark all ${total} printed` : 'No printable pieces selected';
+    completeBtn.disabled = total === 0;
+  }
 
-  const validatedValue = () => {
-    const raw = input.value.trim();
-    const val = Number(raw);
-    if (!/^\d+$/.test(raw) || !Number.isInteger(val) || val < 0 || val > total) {
-      validation.textContent = `Enter a whole number from 0 to ${total}.`;
-      input.setAttribute('aria-invalid', 'true');
-      return null;
-    }
-    validation.textContent = '';
-    input.removeAttribute('aria-invalid');
-    return val;
-  };
+  function renderStatus(state, savedMessage = '') {
+    syncTotal();
+    const saved = state?.confirmedProgress ?? order.progress;
+    summary.textContent = `${saved} of ${printTotal()} pieces currently saved`;
+    const message = state?.error ? productionProgressErrorMessage(state.error, state)
+      : state?.saving ? 'Saving…' : savedMessage;
+    if (validation.textContent !== message) validation.textContent = message;
+    confirmBtn.textContent = state?.error?.code === 'PRINT_PROGRESS_CONFLICT' ? 'Save this count'
+      : state?.error?.retryRequest && Number(input.value) === state.desiredProgress ? 'Retry save' : 'Save count';
+    confirmBtn.disabled = Boolean(state?.saving && Number(input.value) === state.desiredProgress);
+  }
 
-  const setInputValue = value => {
-    input.value = String(Math.min(total, Math.max(0, Number(value) || 0)));
-    validation.textContent = '';
-    input.removeAttribute('aria-invalid');
-  };
-
-  const cleanup = () => {
+  function close() {
+    if (activeProgressEditor !== editor) return;
+    activeProgressEditor = null;
     overlay.classList.add('hidden');
     confirmBtn.onclick = null;
     cancelBtn.onclick = null;
@@ -3389,83 +3415,109 @@ function openProgressModal(order, updateFn) {
     input.oninput = null;
     input.onkeydown = null;
     overlay.onclick = null;
-    setControlsDisabled(false);
-    confirmBtn.textContent = 'Save count';
+    confirmBtn.disabled = false;
     validation.textContent = '';
     input.removeAttribute('aria-invalid');
-  };
+    syncPrintProgressFeedback(order);
+  }
 
-  const commitValue = async val => {
-    if (val === null) {
+  async function saveCount() {
+    const raw = input.value.trim();
+    const count = Number(raw);
+    const total = printTotal();
+    if (!/^\d+$/.test(raw) || !Number.isInteger(count) || count < 0 || count > total) {
+      validation.textContent = `Enter a whole number from 0 to ${total}.`;
+      input.setAttribute('aria-invalid', 'true');
       input.focus();
-      return false;
+      return;
     }
-    setControlsDisabled(true);
-    confirmBtn.textContent = 'Saving…';
-    validation.textContent = `Saving ${val} of ${total}…`;
-    const saved = await saveProductionProgress(order, val, updateFn);
-    if (saved) {
-      cleanup();
-      return true;
+    input.removeAttribute('aria-invalid');
+    const state = getPrintProgressSaveState(order);
+    const versionConflict = ['PRINT_PROGRESS_CONFLICT', 'VERSION_CONFLICT'].includes(state?.error?.code);
+    const result = !versionConflict && state?.error?.retryRequest && count === state.desiredProgress
+      ? retryPrintProgress(order, updateFn)
+      : saveProductionProgress(order, count, updateFn, {
+          mode: 'absolute',
+          baseCount: versionConflict || state?.saving ? state.confirmedProgress : initialCount,
+          baseTotal: total,
+          replacePending: state?.error?.requiresReview,
+        });
+    if (await result) {
+      if (activeProgressEditor === editor && input.value.trim() === raw) close();
     }
-    setControlsDisabled(false);
-    confirmBtn.textContent = 'Try again';
-    validation.textContent = 'The print count was not saved. Check the count and try again.';
-    input.focus();
-    input.select();
-    return false;
-  };
+  }
 
-  confirmBtn.onclick = () => commitValue(validatedValue());
+  function setInputValue(count) {
+    input.value = String(Math.min(printTotal(), Math.max(0, count)));
+    input.oninput();
+  }
+
+  activeProgressEditor = editor;
+  input.value = String(pending?.desiredProgress ?? order.progress);
+  overlay.classList.remove('hidden');
+  syncPrintProgressFeedback(order);
+  confirmBtn.onclick = saveCount;
   decrementBtn.onclick = () => setInputValue((Number(input.value) || 0) - 1);
   incrementBtn.onclick = () => setInputValue((Number(input.value) || 0) + 1);
-  completeBtn.onclick = () => {
-    setInputValue(total);
-    return commitValue(total);
-  };
+  completeBtn.onclick = () => { setInputValue(printTotal()); void saveCount(); };
   input.oninput = () => {
-    validation.textContent = '';
     input.removeAttribute('aria-invalid');
+    renderStatus(getPrintProgressSaveState(order));
   };
   input.onkeydown = event => {
     if (event.key !== 'Enter') return;
     event.preventDefault();
     confirmBtn.click();
   };
-  cancelBtn.onclick = () => cleanup();
-  overlay.onclick = e => { if (e.target.id === 'progress-overlay') cleanup(); };
-
-  overlay.classList.remove('hidden');
+  cancelBtn.onclick = close;
+  overlay.onclick = event => { if (event.target === overlay) close(); };
   input.focus();
   input.select();
 }
 
-function showProductionNotice(message, tone = 'success') {
-  if (document.body.dataset.mobileProgressSaving === 'true') return;
-  let notice = document.getElementById('order-move-toast');
-  if (!notice) {
-    notice = document.createElement('div');
-    notice.id = 'order-move-toast';
-    notice.className = 'order-move-toast';
-    notice.setAttribute('role', 'status');
-    notice.setAttribute('aria-live', 'polite');
-    document.body.appendChild(notice);
+function productionProgressErrorMessage(error, state) {
+  const current = error?.details?.current;
+  const count = current?.printedCount ?? state?.confirmedProgress;
+  const total = current?.garmentCount ?? state?.total;
+  if (error?.code === 'PRINTS_NOT_READY') {
+    return 'This server still requires Prints to be marked In hand before saving progress.';
   }
-  notice.textContent = message;
-  notice.dataset.tone = tone;
-  notice.classList.add('visible');
-  window.clearTimeout(showProductionNotice.timer);
-  showProductionNotice.timer = window.setTimeout(() => notice.classList.remove('visible'), 4200);
-}
-
-function productionProgressErrorMessage(error) {
   if (error?.code === 'INVALID_PRINTED_COUNT') {
-    return 'The print count is higher than the printable piece total. Check the selected items and count.';
+    return Number.isInteger(total)
+      ? `This order has ${total} printable pieces. Enter a whole number from 0 to ${total}.`
+      : 'The print count is outside the printable total. Check the order’s printable pieces.';
+  }
+  if (error?.code === 'PRINT_PROGRESS_CONFLICT' || error?.code === 'VERSION_CONFLICT') {
+    if (error.requiresReview && Number.isInteger(count)) {
+      return 'The earlier save couldn’t be confirmed. The saved count is ' + count + '. Review your entry.';
+    }
+    if (Number.isInteger(current?.garmentCount) && Number.isInteger(state?.baseTotal) && current.garmentCount !== state.baseTotal) {
+      return 'The printable total is now ' + current.garmentCount + '. Review your pending count.';
+    }
+    return Number.isInteger(count)
+      ? `The saved count is now ${count}. Review your pending count.`
+      : 'This order changed while saving. Review the current count.';
   }
   if (error?.code === 'GARMENT_COUNT_UNAVAILABLE' || error?.code === 'GARMENT_COUNT_INCOMPLETE') {
-    return 'The printable piece total is temporarily unavailable. Refresh Shopify and try again.';
+    return 'Couldn’t load all printable pieces for this order. Retry to check again.';
   }
-  return 'Print progress could not be saved. Please try again.';
+  if (error?.authRequired) return 'Reconnect from Shopify Admin, then retry to confirm this save.';
+  if (error?.status === 401 || error?.code === 'PRINT_PROGRESS_AUTH_REQUIRED' || error?.code === 'SHOPIFY_CONTEXT_MISSING') {
+    return 'Reconnect from Shopify Admin to save this count.';
+  }
+  if (error?.status === 403 || error?.code === 'PRINT_PROGRESS_READ_ONLY') {
+    return 'This order is read only. Your entry is still here.';
+  }
+  if (error?.status === 404 || error?.code === 'PRINT_PROGRESS_ORDER_UNAVAILABLE') {
+    return 'Couldn’t find this order. Retry to check whether it’s still available.';
+  }
+  if (error?.retryRequest || error?.code === 'PRINT_PROGRESS_UNCONFIRMED') {
+    const submitted = error?.retryRequest?.payload?.patch?.printed_count ?? state?.retryAttempt?.target ?? state?.desiredProgress;
+    return Number.isInteger(submitted)
+      ? `Couldn’t confirm whether ${submitted} was saved. Your entry is still here.`
+      : 'Couldn’t confirm the save. Your entry is still here.';
+  }
+  return 'Order Manager couldn’t save the count. Your entry is still here.';
 }
 
 let productionProgressCoordinator = null;
@@ -3475,7 +3527,35 @@ function progressSaveStatus(message, tone = '') {
   if (!status) return;
   status.classList.remove('is-success', 'is-error');
   if (tone) status.classList.add(`is-${tone}`);
-  status.textContent = message;
+  if (status.textContent !== message) status.textContent = message;
+}
+
+function getPrintProgressSaveState(order) {
+  return productionProgressCoordinator?.stateFor(order) || null;
+}
+
+function syncPrintProgressFeedback(order, savedMessage = '') {
+  if (!detailOrder || boardOrderIdentity(order) !== boardOrderIdentity(detailOrder)) return;
+  const state = getPrintProgressSaveState(order);
+  const reminder = document.getElementById('progress-readiness-note');
+  if (reminder) reminder.hidden = !order._candidate || !order.totalApparel || Boolean(order.printsStatus) || order.progress >= order.totalApparel;
+  const retry = document.getElementById('progress-retry');
+  if (activeProgressEditor && boardOrderIdentity(activeProgressEditor.order) === boardOrderIdentity(order)) {
+    activeProgressEditor.renderStatus(state, savedMessage);
+    progressSaveStatus('');
+    if (retry) retry.classList.add('hidden');
+    return;
+  }
+  if (state?.error) progressSaveStatus(productionProgressErrorMessage(state.error, state), 'error');
+  else if (state?.saving) progressSaveStatus('Saving…');
+  else progressSaveStatus(savedMessage, savedMessage ? 'success' : '');
+  if (!retry) return;
+  const review = ['PRINT_PROGRESS_CONFLICT', 'VERSION_CONFLICT', 'INVALID_PRINTED_COUNT'].includes(state?.error?.code);
+  retry.classList.toggle('hidden', !state?.error || state.error.status === 403 || state.error.code === 'PRINT_PROGRESS_READ_ONLY');
+  retry.textContent = review ? 'Review count' : 'Retry';
+  retry.onclick = review
+    ? () => openProgressModal(detailOrder, detailOrder._updateProgressUI)
+    : () => retryPrintProgress(detailOrder, detailOrder._updateProgressUI);
 }
 
 function getProductionProgressCoordinator() {
@@ -3484,51 +3564,53 @@ function getProductionProgressCoordinator() {
     throw new Error('Order Detail progress state is unavailable.');
   }
   productionProgressCoordinator = window.OrderDetailState.createProgressSaveCoordinator({
-    commit: (order, progress, stage) => window.api.updateProgress({
+    commit: (order, progress, stage, attempt) => window.api.updateProgress({
       name: order.name,
-      ...(order._candidate ? { provider: order._provider || 'shopify', orderKey: String(order._orderKey || order._gid) } : {}),
+      ...(order._candidate ? {
+        provider: order._provider || 'shopify', orderKey: String(order._orderKey || order._gid),
+        mode: attempt.mode, baseCount: attempt.baseCount, baseTotal: attempt.baseTotal,
+        retryRequest: attempt.retryRequest,
+      } : {}),
       progress,
-      ...(stage ? { stage } : {})
+      ...(stage ? { stage } : {}),
     }),
     notify: ({ phase, order, state, error, stageChanged }) => {
+      if (order._candidate) {
+        patchLocalOrders([{ provider: order._provider, orderKey: order._orderKey || order._gid }], candidate => {
+          if (candidate._version > state.confirmedVersion && phase !== 'saving') return null;
+          return { progress: order.progress };
+        });
+        syncProductionWorkloadUi();
+      }
       document.dispatchEvent(new CustomEvent('printmo:progress-save', { detail: { phase, order, error, stageChanged } }));
-      if (phase === 'optimistic' || phase === 'saving') {
-        progressSaveStatus(`Saving ${state.desiredProgress} / ${state.total}…`);
-        return;
-      }
-      if (phase === 'saved') {
-        progressSaveStatus(`${state.confirmedProgress} / ${state.total} saved`, 'success');
-        document.getElementById('badge-production-complete')
-          ?.classList.toggle('hidden', order.productionStage !== 'completed');
-        void renderBoardFromLocalState([order.status || 'received']);
-        if (stageChanged) {
-          showProductionNotice(order.productionStage === 'completed'
-            ? 'Order moved to Printed'
-            : 'Order returned to To Print');
+      if (detailOrder && boardOrderIdentity(detailOrder) === boardOrderIdentity(order)) {
+        if (detailOrder !== order) {
+          if (phase === 'saving' || detailOrder._version <= state.confirmedVersion) detailOrder.progress = order.progress;
+          detailOrder._updateProgressUI?.();
         }
-        return;
-      }
-      if (phase === 'error') {
-        console.error('Unable to save print progress', error);
-        progressSaveStatus(productionProgressErrorMessage(error), 'error');
-        showProductionNotice(productionProgressErrorMessage(error), 'error');
-        if (order._candidate) {
-          void renderBoard().catch(() => renderBoardFromLocalState([order.status || 'received']));
-        } else {
-          void renderBoardFromLocalState([order.status || 'received']);
+        const message = phase !== 'saved' ? '' : !stageChanged ? 'Saved'
+          : order.productionStage === 'completed' ? 'Moved to Printed' : 'Returned to To Print';
+        if (phase === 'saved') {
+          document.getElementById('badge-production-complete')
+            ?.classList.toggle('hidden', order.productionStage !== 'completed');
         }
+        syncPrintProgressFeedback(detailOrder, message);
       }
-    }
+      if (phase === 'saved') void renderBoardFromLocalState([order.status || 'received'], { invalidateQueueLoads: false });
+      if (phase === 'error') console.error('Unable to save print progress', error);
+    },
   });
   return productionProgressCoordinator;
 }
 
-function saveProductionProgress(order, nextProgress, updateFn) {
-  if (order._eligibilityMutationPending) return Promise.resolve(false);
+function saveProductionProgress(order, nextProgress, updateFn, options = {}) {
   return getProductionProgressCoordinator().request(order, nextProgress, {
-    total: order.totalApparel,
-    update: updateFn
+    ...options, total: options.total ?? order.totalApparel ?? printablePieceTotal(order), update: updateFn,
   });
+}
+
+function retryPrintProgress(order, updateFn) {
+  return getProductionProgressCoordinator().retry(order, updateFn);
 }
 
 // close handlers
@@ -3590,6 +3672,10 @@ async function renderBoard(options = {}) {
       if (boardHasRendered && boardInteractionBusy()) {
         boardRefreshDeferred = true;
         return false;
+      }
+      for (const order of nextOrders) {
+        const save = getPrintProgressSaveState(order);
+        if (save?.saving) order.progress = save.desiredProgress;
       }
       const changedStatuses = changedCandidateBoardStatuses(allOrders, nextOrders);
       allOrders = nextOrders;
@@ -3668,7 +3754,13 @@ async function renderBoard(options = {}) {
   return { rendered: true, stale: false, statuses: statusesToRender };
 }
 
+function countOrdersHiddenBySource(orders) {
+  if (!isShopifyBoardView()) return 0;
+  return orders.filter(order => window.OrderBoardModel?.matchesOrderSource?.(order) === false).length;
+}
+
 // recalc summary from “toOrder” items
+// Build Order actions use the full staged order set.
 function updateSummary() {
   const picks = allOrders.filter(x => x.status === 'toOrder' && orderIsVisibleOnOperationalBoard(x));
   const summary = { Garments: 0, Prints: 0 };
@@ -3689,7 +3781,9 @@ function updateSummary() {
     const orderLabel = picks.length === 1 ? 'order' : 'orders';
     const garmentLabel = summary.Garments === 1 ? 'garment' : 'garments';
     compactTotal.className = 'staged-order-total';
-    compactTotal.textContent = `${picks.length} ${orderLabel} · ${summary.Garments} ${garmentLabel} staged`;
+    const hiddenCount = countOrdersHiddenBySource(picks);
+    const sourceNote = hiddenCount ? ` · ${hiddenCount} hidden by Source` : '';
+    compactTotal.textContent = `${picks.length} ${orderLabel} · ${summary.Garments} ${garmentLabel} staged${sourceNote}`;
     const originalTotal = document.createElement('span');
     originalTotal.className = 'staged-order-original-total';
     originalTotal.textContent = cartTotal.textContent;
@@ -4018,6 +4112,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   initMobileTabs();
   initPrintTabs();
+  window.OrderBoardModel?.sourceFilter?.subscribe(() => {
+    if (!isShopifyBoardView() || !boardHasRendered) return;
+    if (bundleMode) document.getElementById(`${bundleMode.status}-bundle-cancel`)?.click();
+    const bundleOverlay = document.getElementById('bundle-overlay');
+    if (bundleOverlay && !bundleOverlay.classList.contains('hidden')) closeBundleModal();
+    BOARD_STATUSES.forEach(status => renderStatusColumn(status));
+    window.applyOrderManagerPipelineTriage?.();
+  });
   setupBoardLoadRecovery();
   setupManualMockupControls();
   setupManualDesignControls();
@@ -4032,10 +4134,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   } else {
     submitBtn.addEventListener('click', async () => {
       const buildOrders = allOrders.filter(x => x.status === 'toOrder' && orderIsVisibleOnOperationalBoard(x));
-      const heldCount = buildOrders.filter(order => window.SupplierResults?.submissionBlocked(order)).length;
-      const toOrder = buildOrders
-        .filter(order => !window.SupplierResults?.submissionBlocked(order))
-        .map(x => x.name);
+      const submitOrders = buildOrders.filter(order => !window.SupplierResults?.submissionBlocked(order));
+      const heldCount = buildOrders.length - submitOrders.length;
+      const toOrder = submitOrders.map(order => order.name);
       if (!toOrder.length) {
         if (heldCount) {
           document.getElementById('ss-submit-status').textContent = `${heldCount} orders need their saved S&S result checked before another submission.`;
@@ -4044,6 +4145,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         return alert('Drag some cards into “Drag cards here” first.');
       }
+
+      const hiddenCount = countOrdersHiddenBySource(submitOrders);
+      if (hiddenCount && !window.confirm(`Submit ${toOrder.length} eligible staged orders to S&S, including ${hiddenCount} hidden by the Source filter?`)) return;
 
       submitBtn.textContent = 'Submitting…';
       submitBtn.disabled = true;
@@ -4084,12 +4188,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.warn('⚠️ #clear-picked button not found');
   } else {
     clearBtn.addEventListener('click', async () => {
-      const toOrder = allOrders
-        .filter(o => o.status === 'toOrder' && orderIsVisibleOnOperationalBoard(o))
-        .map(o => o.name);
+      const staged = allOrders.filter(order => order.status === 'toOrder' && orderIsVisibleOnOperationalBoard(order));
+      if (!staged.length) return;
 
-      if (!toOrder.length) return;
+      const hiddenCount = countOrdersHiddenBySource(staged);
+      if (hiddenCount && !window.confirm(`Return all ${staged.length} staged orders to Pipeline, including ${hiddenCount} hidden by the Source filter?`)) return;
 
+      const toOrder = staged.map(order => order.name);
       clearBtn.disabled = true;
       try {
         if (typeof window.api.updateStatuses === 'function') {

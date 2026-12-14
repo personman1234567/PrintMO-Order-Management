@@ -9,7 +9,7 @@ import { createStorefrontReportsService } from './storefront-reports.mjs';
 import { createStorefrontSetupService } from './storefront-setup.mjs';
 import { DEFAULT_STOREFRONT_REPORT_PROFILE } from './storefront-report-profiles.mjs';
 import { createGarmentCostService, unavailableEstimate } from './garment-costs.mjs';
-import { createPrintBatchService, orderedDate, materialBatchLabel } from './material-batches.mjs';
+import { createPrintBatchService, orderedDate, materialBatchLabel, receiptCanAdvance, receiptMatchesLines } from './material-batches.mjs';
 import { createProductionRunService } from './production-run.mjs';
 import { handlePreparedDraftRequest, handlePublicPreparedOrderRequest } from './prepared-order-drafts.mjs';
 import { isSupplierService, consolidateSupplierEvidence, claimSupplierAttempt } from './supplier-submission.mjs';
@@ -138,6 +138,10 @@ async function handleStorefrontManagement(request,env,origin,headers,identity){
  else if(!id&&request.method==='POST')result=await service.create(await storefrontSetupBody(request),actor);
  else if(id==='register'&&request.method==='POST')result=await service.register(await storefrontSetupBody(request),actor);
  else if(parts.length===1&&request.method==='GET')result=await service.store(id);
+ else if(area==='launch'&&parts.length===2&&request.method==='GET')result=await service.launch(id);
+ else if(area==='launch'&&parts.length===2&&request.method==='PUT')result=await service.approveLaunch(id,await storefrontSetupBody(request),actor);
+ else if(area==='launch'&&item==='publish'&&parts.length===3&&request.method==='POST')result=await service.publishLaunch(id,await storefrontSetupBody(request),actor);
+ else if(area==='launch'&&item==='verification'&&parts.length===3&&request.method==='PUT')result=await service.verifyLaunch(id,await storefrontSetupBody(request),actor);
  else if(area==='appearance'&&request.method==='PUT')result=await service.saveAppearance(id,await storefrontSetupBody(request),actor);
  else if(area==='details'&&request.method==='PUT')result=await service.saveDetails(id,await storefrontSetupBody(request),actor);
  else if(area==='work'&&request.method==='GET')result=await service.work(id);
@@ -147,7 +151,7 @@ async function handleStorefrontManagement(request,env,origin,headers,identity){
  else if(area==='products'&&item&&request.method==='GET')result=await service.product(id,item);
  else if(area==='products'&&item&&request.method==='PUT')result=await service.saveProduct(id,item,await storefrontSetupBody(request),actor);
  if(result===undefined)return v1Error({code:'METHOD_NOT_ALLOWED',message:'This storefront action is unavailable.'},origin,headers,405);return jsonResponse(result,origin,headers,200,{'Cache-Control':'private, no-store'});
- }catch(error){const known=error?.code&&Number.isInteger(error.status)&&error.status>=400&&error.status<500;return v1Error(known?error:{code:'STOREFRONT_UNAVAILABLE',message:'The storefront action could not finish. Your entries are retained; retry the same save.'},origin,headers,known?error.status:503);}
+ }catch(error){const known=error?.code&&Number.isInteger(error.status)&&error.status>=400&&error.status<500;return v1Error(known?error:{code:'STOREFRONT_UNAVAILABLE',message:'The storefront action could not finish. Your entries are retained; retry the same save.'},origin,headers,known?error.status:503,known?error.details:undefined);}
 }
 
 const oidcCache = new Map();
@@ -244,6 +248,69 @@ export default {
     async fetch(request, env, ctx) {
         const url = new URL(request.url);
 
+        const agentRoot = '/order-manager/agent/v1';
+        if (url.pathname.startsWith(agentRoot + '/') ||
+            url.pathname === '/.well-known/oauth-authorization-server' ||
+            url.pathname === '/.well-known/oauth-protected-resource' + agentRoot + '/mcp' ||
+            url.pathname === '/.well-known/oauth-protected-resource') {
+            if (!env.ORDER_AGENT_GRANTS || !env.ORDER_AGENT_ORIGIN) return new Response('Not Found', { status: 404 });
+            const [mcp, reads, paid] = await Promise.all([
+                import('./order-agent-mcp.mjs'), import('./order-agent-reads.mjs'), import('./order-agent-paid-mockup.mjs')
+            ]);
+            const domain = shopDomain(env);
+            const deps = {
+                graphql: coordinatorGraphQL,
+                async shop() {
+                    const owner = await requireOrderDb(env).prepare(
+                        'SELECT id FROM shops WHERE shop_domain = ? AND uninstalled_at IS NULL'
+                    ).bind(domain).first();
+                    if (!owner) throw Object.assign(new Error('Order Manager is unavailable for this shop.'), {
+                        code: 'SHOP_UNAVAILABLE', status: 503
+                    });
+                    return owner;
+                },
+                isGarmentLine(item) {
+                    const roles = (item.customAttributes || [])
+                        .filter(attribute => ['batch_role', 'group_role', '_batch_role', '_group_role'].includes(attribute.key))
+                        .map(attribute => String(attribute.value).toLowerCase()).filter(Boolean);
+                    if (isBatchPrintItem(item) || isSupplierService(item)) return false;
+                    return roles.length ? roles.every(role => role === 'garment') : isBatchGarmentItem(item);
+                },
+                isPrintLine: isBatchPrintItem,
+                productionStages: PRODUCTION_STAGES,
+                paidArtworkSnapshot: (shopId, gid) => paid.readPaidArtworkSnapshot(requireOrderDb(env), shopId, gid),
+                paidOrderVersion: paid.agentPaidOrderVersion,
+                manualMockups: env.PREVIEWS ? async orderNumber =>
+                    (await readManualManifest(env, orderNumber, { strict: true })).assets : undefined,
+                readManualMockup: env.PREVIEWS ? async (orderNumber, assetId) => {
+                    const manifest = await readManualManifest(env, orderNumber, { strict: true });
+                    const asset = manifest.assets.find(item => item.id === assetId && item.role === 'mockup');
+                    if (!asset || !['png', 'jpg', 'jpeg', 'webp'].some(ext => asset.key === manualMockupKey(orderNumber, assetId, ext))) return null;
+                    return readAgentMockupObject(env.PREVIEWS, asset.key, asset.contentType);
+                } : undefined,
+                readCanonicalMockup: env.R2_BUCKET ? async (shopId, record, assetId) => {
+                    const asset = await requireOrderDb(env).prepare(`
+                      SELECT a.object_key, a.content_type FROM asset_manifests a
+                      LEFT JOIN asset_manifest_links l ON l.asset_id = a.id
+                      WHERE a.id = ? AND a.shop_id = ? AND a.order_gid = ? AND a.state = 'active' AND a.preview_kind = ''
+                        AND COALESCE(l.preview_kind, '') = '' AND COALESCE(l.role, a.role) = 'mockup'
+                      LIMIT 1
+                    `).bind(assetId, shopId, record.gid).first();
+                    return asset ? readAgentMockupObject(env.R2_BUCKET, asset.object_key, asset.content_type) : null;
+                } : undefined,
+            };
+            const agentReads = reads.createOrderAgentReads(env, deps);
+            return mcp.handleOrderAgentMcp(request, env, ctx, {
+                shopDomain: domain,
+                reads: agentReads,
+                paidMockups: paid.createOrderAgentPaidMockup(env, {
+                    shop: deps.shop, isGarmentLine: deps.isGarmentLine, stableAssetId, safeAssetName,
+                    readOrderSelection: gid => agentReads.readOrderSelection({ shop: domain, kind: 'order', gid })
+                }),
+                drafts: createDraftOrderService(env, { ...deps, isAgentGarmentLine: deps.isGarmentLine })
+            });
+        }
+
         // Only proxy the order-manager API paths
         if (!url.pathname.startsWith("/order-manager/")) {
             return new Response("Not Found", { status: 404 });
@@ -321,7 +388,7 @@ export default {
 
         // The signed one-minute ticket is the authorization for cross-origin
         // image-tag reads. Its payload contains only the opaque manifest ID.
-        if (url.pathname.startsWith("/order-manager/v1/assets/") && url.pathname.endsWith("/read") && request.method === "GET") {
+        if (request.method === "GET" && matchAssetReadPath(url.pathname)) {
             return handleV1AssetRead(request, env, allowOrigin || origin || "*", reqAllowHeaders);
         }
 
@@ -343,6 +410,9 @@ export default {
         }
 
         if (url.pathname === '/order-manager/v1/storefront-management' || url.pathname.startsWith('/order-manager/v1/storefront-management/')) return handleStorefrontManagement(request,env,allowOrigin || origin || '*',reqAllowHeaders,identity);
+        if (url.pathname === '/order-manager/v1/browse-menu' || url.pathname.startsWith('/order-manager/v1/browse-menu/')) {
+            return handleBrowseMenu(request, env, url, allowOrigin || origin || '*', reqAllowHeaders, identity);
+        }
         if (url.pathname === '/order-manager/v1/storefront-setup' || url.pathname.startsWith('/order-manager/v1/storefront-setup/')) {
             return handleStorefrontSetup(request, env, allowOrigin || origin || '*', reqAllowHeaders, identity);
         }
@@ -367,19 +437,14 @@ export default {
             try {
                 const shop = await d1Shop(env);
                 const service = createPrintBatchService(requireOrderDb(env), shop.id, {
-                    readOrder: async id => {
-                        const read = await readProductionMetafield(env, id);
-                        return { name: read.order.name, version: read.state.revision,
-                            eligible: !read.order.cancelledAt && read.order.displayFulfillmentStatus !== 'FULFILLED'
-                                && !read.state.archivedAt && read.state.stage !== 'completed',
-                            ordered: Boolean(read.state.readiness.printsOrdered), ready: Boolean(read.state.readiness.printsReady), savedSheet: Boolean(read.state.printsOnSavedSheet) };
-                    },
-                    mutateOrder: async (id, expectedVersion, patch, idempotencyKey) => {
+                    readOrder: id => readPrintBatchOrder(env, id),
+                    mutateOrder: async (id, expectedVersion, patch, idempotencyKey, actor, allowMove) => {
                         const inner = new Request(new URL('/order-manager/v1/orders/' + encodeURIComponent(id) + '/production', request.url),
                             { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedVersion, patch, idempotencyKey }) });
-                        const response = await handleV1ProductionPatch(inner, env, allowOrigin || origin || '*', reqAllowHeaders, identity);
+                        const response = await handleV1ProductionPatch(inner, env, allowOrigin || origin || '*', reqAllowHeaders, identity, allowMove ? { kind: 'prints' } : null);
                         const result = await response.json();
                         if (response.status !== 200 || !result.production) throw Object.assign(new Error('Canonical print save not confirmed.'), { code: result.error?.code || 'SAVE_UNCONFIRMED' });
+                        return result;
                     }
                 });
                 const actor = shelfActor(identity);
@@ -577,6 +642,9 @@ export default {
                 reqAllowHeaders, identity
             );
         }
+        if (url.pathname === "/order-manager/blanks-batches/lookup") {
+            return handleSupplierLookup(request, env, allowOrigin || origin || "*", reqAllowHeaders);
+        }
         if (url.pathname === "/order-manager/blanks-batches/status-refresh") {
             return handleBlanksBatchStatusRefresh(request, env, allowOrigin || origin || "*", reqAllowHeaders);
         }
@@ -683,10 +751,6 @@ export default {
 
         if (url.pathname.startsWith("/order-manager/v1/catalog-previews/") && url.pathname.endsWith("/read-ticket") && request.method === "POST") {
             return handleEtsyCatalogPreviewReadTicket(request, env, allowOrigin || origin || "*", reqAllowHeaders);
-        }
-
-        if (url.pathname.startsWith("/order-manager/v1/assets/") && url.pathname.endsWith("/read") && request.method === "GET") {
-            return handleV1AssetRead(request, env, allowOrigin || origin || "*", reqAllowHeaders);
         }
 
         if (url.pathname === "/order-manager/v1/parity/check" && request.method === "POST") {
@@ -811,6 +875,37 @@ function pickAllowOrigin(origin, env) {
     if (suffix && (hostname === suffix || hostname.endsWith(`.${suffix}`))) return normalizedOrigin;
 
     return "";
+}
+
+async function handleBrowseMenu(request, env, url, origin, allowHeaders, identity) {
+    const privateHeaders = { 'Cache-Control': 'private, no-store' };
+    const fail = (message, status) => jsonResponse({ error: message }, origin, allowHeaders, status, privateHeaders);
+    if (identity.kind !== 'shopify') return fail('Open Browse Templates in the Shopify Order Manager app.', 403);
+    if (!env.BROWSE_MENU) return fail('The Designer Testing 2 menu service is unavailable.', 503);
+    const prefix = '/order-manager/v1/browse-menu';
+    const path = url.pathname.slice(prefix.length) || '/';
+    const method = request.method;
+    const previewAsset = /^\/release\/[a-zA-Z0-9_-]{1,120}$/.test(path);
+    if ((path !== '/' || !['GET', 'PUT'].includes(method)) && !(previewAsset && method === 'GET')) {
+        return fail('Browse menu route not found.', 404);
+    }
+    try {
+        const headers = { 'X-PM-Browse-Actor': `shopify:${identity.subject}` };
+        let body;
+        if (method === 'PUT') {
+            if (Number(request.headers.get('Content-Length')) > 65_536) return fail('The menu is too large.', 413);
+            body = await request.text();
+            if (body.length > 65_536) return fail('The menu is too large.', 413);
+            headers['Content-Type'] = 'application/json';
+        }
+        const reply = await env.BROWSE_MENU.fetch(new Request(`https://browse-menu.internal${path}${url.search}`, { method, headers, body }));
+        return new Response(reply.body, { status: reply.status, headers: {
+            ...corsHeaders(origin, allowHeaders), ...privateHeaders,
+            'Content-Type': reply.headers.get('Content-Type') || 'application/octet-stream',
+        } });
+    } catch {
+        return fail('The Designer Testing 2 menu service is unavailable. Try again.', 503);
+    }
 }
 
 function corsHeaders(allowOrigin, allowHeaders) {
@@ -1769,7 +1864,7 @@ async function readBlanksBatchIndex(env) {
 }
 
 function supplierNumbers(reference) {
-    const parts = String(reference || '').split(',').map(value => value.trim()).filter(Boolean);
+    const parts = String(reference || '').split(',').map(value => value.trim().replace(/^#\s*/, '')).filter(Boolean);
     if (parts.length > 25 || new Set(parts).size !== parts.length) return [];
     return parts.every(value => /^\d{5,12}$/.test(value)) ? parts : [];
 }
@@ -1789,10 +1884,77 @@ async function readSupplierStatus(env, number) {
 }
 
 async function writeSupplierStatus(env, item) {
-    if (!item || !/^\d{5,12}$/.test(String(item.orderNumber || '')) || !item.observedAt) return;
+    if (!item || !/^\d{5,12}$/.test(String(item.orderNumber || '')) || (!item.observedAt && !item.attemptedAt)) return;
     await env.PREVIEWS.put(`${SUPPLIER_STATUS_PREFIX}${item.orderNumber}.json`, JSON.stringify(item), {
         httpMetadata: { contentType: 'application/json' },
     });
+}
+
+// Only publish carton contents as a complete set. Keep item descriptions, prices
+// and invoice lines out of the board cache, even if a new gateway adds fields.
+function supplierBoxContents(item) {
+    const { invoices, boxes } = item;
+    if (item.boxLinesComplete !== true || item.testOrder || item.linesTruncated
+        || !Array.isArray(invoices) || !invoices.length || invoices.length > 80
+        || !Array.isArray(boxes) || !boxes.length || boxes.length > 250 || boxes.length !== item.totalBoxes) return null;
+    const validText = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max
+        && value === value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+    const remaining = new Map(), seen = new Set(), contents = [];
+    let invoiceRows = 0, boxRows = 0;
+    for (const invoice of invoices) {
+        if (!validText(invoice?.invoiceNumber, 40) || remaining.has(invoice.invoiceNumber)
+            || !Number.isInteger(invoice.totalBoxes) || invoice.totalBoxes < 1 || invoice.testOrder || invoice.linesTruncated
+            || !Array.isArray(invoice.lines) || !invoice.lines.length || (invoiceRows += invoice.lines.length) > 250) return null;
+        const units = new Map();
+        for (const line of invoice.lines) {
+            if (!validText(line?.sku, 120) || !Number.isInteger(line.qtyShipped) || line.qtyShipped < 0
+                || line.qtyShipped > 999999999 || !Number.isInteger(line.qtyOrdered) || line.qtyShipped > line.qtyOrdered) return null;
+            units.set(line.sku, (units.get(line.sku) || 0) + line.qtyShipped);
+        }
+        remaining.set(invoice.invoiceNumber, { units, count: invoice.totalBoxes });
+    }
+    for (const box of boxes) {
+        const invoice = remaining.get(box?.invoiceNumber);
+        if (!invoice || !validText(box.trackingNumber, 120) || (box.boxNumber && !validText(box.boxNumber, 40))
+            || !Array.isArray(box.lines) || !box.lines.length || (boxRows += box.lines.length) > 250) return null;
+        const identity = JSON.stringify([box.invoiceNumber, box.trackingNumber, (box.boxNumber || '').replace(/^0+(?=\d+$)/, '')]);
+        if (seen.has(identity)) return null;
+        seen.add(identity);
+        invoice.count--;
+        const lines = new Map();
+        for (const line of box.lines) {
+            const left = invoice.units.get(line?.sku);
+            if (left === undefined || !Number.isInteger(line.qtyShipped) || line.qtyShipped < 1 || line.qtyShipped > left
+                || lines.has(line.sku)) return null;
+            invoice.units.set(line.sku, left - line.qtyShipped);
+            lines.set(line.sku, line.qtyShipped);
+        }
+        contents.push(Array.from(lines, ([sku, qtyShipped]) => ({ sku, qtyShipped })));
+    }
+    for (const { count, units } of remaining.values()) {
+        if (count !== 0 || [...units.values()].some(qty => qty !== 0)) return null;
+    }
+    return contents;
+}
+
+function supplierStatusSnapshot(item, attemptedAt) {
+    const pick = (row, keys) => Object.fromEntries(keys.filter(key => row?.[key] === null
+        || ['string', 'number', 'boolean'].includes(typeof row?.[key])).map(key => [key, row[key]]));
+    const statusFields = ['state', 'orderStatus', 'deliveryStatus', 'trackingNumber', 'totalBoxes', 'deliveredBoxes',
+        'testOrder', 'linesComplete', 'linesTruncated'];
+    const shipmentFields = ['invoiceNumber', 'warehouse', 'carrier', 'expectedDeliveryDate'];
+    const contents = supplierBoxContents(item);
+    return {
+        ...pick(item, ['orderNumber', 'observedAt', ...statusFields]), attemptedAt,
+        invoices: Array.isArray(item.invoices) ? item.invoices.slice(0, 80).map(invoice =>
+            pick(invoice, [...statusFields, ...shipmentFields, 'shipDate'])) : undefined,
+        boxLinesComplete: contents !== null,
+        boxes: Array.isArray(item.boxes) ? item.boxes.slice(0, 250).map((box, index) => ({
+            ...pick(box, [...shipmentFields, 'trackingNumber', 'boxNumber', 'origin', 'deliveredAt',
+                'checkpoint', 'checkpointLocation', 'checkpointAt']),
+            ...(contents ? { lines: contents[index] } : {}),
+        })) : undefined,
+    };
 }
 
 function summarizeSupplierStatuses(items) {
@@ -1800,18 +1962,24 @@ function summarizeSupplierStatuses(items) {
     const known = items.filter(Boolean);
     if (!known.length) return { state: 'pending', items: [], observedAt: '' };
     const states = known.map(item => item.state);
+    const complete = known.length === items.length;
     let state = 'processing';
     if (states.includes('exception')) state = 'exception';
-    else if (states.includes('canceled')) state = 'canceled';
-    else if (known.length === items.length && states.every(value => value === 'delivered')) state = 'delivered';
-    else if (states.includes('delivered') || states.includes('partially_delivered')) state = 'partially_delivered';
+    else if (states.includes('canceled')) state = states.every(value => value === 'canceled') ? 'canceled' : 'exception';
+    else if (states.includes('not_found')) state = states.every(value => value === 'not_found') ? 'not_found' : 'exception';
+    else if (states.includes('unavailable')) state = 'unavailable';
+    else if (complete && states.every(value => value === 'picked_up')) state = 'picked_up';
+    else if (complete && states.every(value => value === 'delivered' || value === 'picked_up')) state = 'delivered';
+    else if (states.some(value => ['delivered', 'picked_up', 'partially_delivered'].includes(value))) state = 'partially_delivered';
+    else if (!complete) state = 'pending';
+    else if (states.includes('unknown')) state = 'unknown';
     else if (states.includes('out_for_delivery')) state = 'out_for_delivery';
     else if (states.includes('in_transit')) state = 'in_transit';
     else if (states.includes('pickup_ready')) state = 'pickup_ready';
-    else if (states.every(value => value === 'not_found')) state = 'not_found';
     return {
         state,
         observedAt: known.map(item => item.observedAt || '').sort()[0] || '',
+        refreshFailed: known.some(item => item.refreshFailed),
         items: items.map(item => item || null),
     };
 }
@@ -1823,25 +1991,73 @@ async function supplierStatusForReference(env, reference) {
     return summarizeSupplierStatuses(items);
 }
 
+async function lookupSupplierOrders(env, numbers) {
+    const result = await upstreamDataRequest(env, `/order-manager/v1/supplier/ss/order-status?orders=${numbers.join(',')}`);
+    const items = Array.isArray(result?.items) ? result.items : [];
+    const byNumber = new Map(items.map(item => [item?.orderNumber, item]));
+    if (items.length !== numbers.length || numbers.some(number => !Number.isFinite(Date.parse(byNumber.get(number)?.observedAt)))) {
+        throw new Error('Invalid S&S status gateway response');
+    }
+    return numbers.map(number => byNumber.get(number));
+}
+
+// Staff can inspect one purchase before selecting its customer orders. No batch, receipt or order writes.
+async function handleSupplierLookup(request, env, allowOrigin, reqAllowHeaders) {
+    if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+    const body = await request.json().catch(() => null);
+    const number = String(body?.orderNumber || '').trim();
+    if (!/^\d{5,12}$/.test(number)) return jsonResponse({ error: 'Enter one numeric S&S order number.' }, allowOrigin, reqAllowHeaders, 400);
+    try {
+        const [item] = await lookupSupplierOrders(env, [number]);
+        return jsonResponse({ item }, allowOrigin, reqAllowHeaders);
+    } catch {
+        return jsonResponse({ error: 'S&S lookup is temporarily unavailable.' }, allowOrigin, reqAllowHeaders, 502);
+    }
+}
+
 async function syncSupplierOrderStatuses(env, requestedNumbers = null) {
-    if (!env.PREVIEWS || !env.UPSTREAM_BASE || !env.ORDER_MANAGER_ADMIN_KEY) return { checked: 0 };
+    if (!env.PREVIEWS || !env.UPSTREAM_BASE || !env.ORDER_MANAGER_ADMIN_KEY) {
+        if (requestedNumbers) throw new Error('S&S status is not configured');
+        return { checked: 0 };
+    }
     const index = await readBlanksBatchIndex(env);
     const active = requestedNumbers ? index.batches : index.batches.filter(batch => Number(batch.missingGarments) > 0);
     const numbers = [...new Set(active.flatMap(batch => supplierNumbers(batch.supplierOrderNumber)))];
     const candidates = requestedNumbers ? numbers.filter(number => requestedNumbers.includes(number)) : numbers;
     if (!candidates.length) return { checked: 0 };
     const snapshots = await Promise.all(candidates.map(async number => ({ number, status: await readSupplierStatus(env, number) })));
-    snapshots.sort((a, b) => String(a.status?.observedAt || '').localeCompare(String(b.status?.observedAt || '')));
-    const due = snapshots.filter(({ status }) => !status?.observedAt || Date.now() - Date.parse(status.observedAt) >= 60000);
-    const chosen = due.slice(0, 25).map(entry => entry.number);
-    if (!chosen.length) return { checked: 0 };
-    const result = await upstreamDataRequest(env, `/order-manager/v1/supplier/ss/order-status?orders=${chosen.join(',')}`);
-    const items = Array.isArray(result?.items) ? result.items : [];
-    if (items.length !== chosen.length || items.some(item => !chosen.includes(item?.orderNumber))) {
-        throw new Error('Invalid S&S status gateway response');
+    // Recheck pre-carton records once, while preserving the normal backoff after a failed refresh.
+    const lastCheck = entry => entry.status?.boxLinesComplete === undefined && !entry.status?.refreshFailed
+        ? 0 : Date.parse(entry.status?.attemptedAt || entry.status?.observedAt) || 0;
+    const due = snapshots.filter(entry => Date.now() - lastCheck(entry) >= 60000).sort((a,b) => lastCheck(a) - lastCheck(b)).slice(0,25);
+    if (!due.length) return { checked: 0 };
+    const attemptedAt = new Date().toISOString();
+    let checked = 0;
+    async function refresh(group, depth) {
+        let items;
+        try {
+            items = await lookupSupplierOrders(env, group.map(entry => entry.number));
+        } catch (error) {
+            // Isolate bad references without multiplying upstream calls indefinitely on an outage.
+            const invalidGroup = ['INVALID_SUPPLIER_RESPONSE', 'Invalid S&S status gateway response',
+                'UPSTREAM_HTTP_400', 'UPSTREAM_HTTP_422'].includes(error.message);
+            if (group.length > 1 && depth < 2 && invalidGroup) {
+                const middle = Math.ceil(group.length / 2);
+                await refresh(group.slice(0,middle), depth + 1);
+                await refresh(group.slice(middle), depth + 1);
+                return;
+            }
+            await Promise.all(group.map(async ({ number, status }) => {
+                const previous = status || { orderNumber: number, state: 'unavailable', observedAt: '' };
+                await writeSupplierStatus(env, { ...previous, refreshFailed: true, attemptedAt });
+            }));
+            return;
+        }
+        await Promise.all(items.map(item => writeSupplierStatus(env, supplierStatusSnapshot(item, attemptedAt))));
+        checked += items.length;
     }
-    await Promise.all(items.map(item => writeSupplierStatus(env, item)));
-    return { checked: chosen.length };
+    await refresh(due, 0);
+    return { checked, failed: due.length - checked };
 }
 
 async function handleBlanksBatchStatusRefresh(request, env, allowOrigin, reqAllowHeaders) {
@@ -1950,7 +2166,19 @@ function hydrateManualManifest(manifest, request) {
     };
 }
 
-async function readManualManifest(env, orderNumber) {
+async function readAgentMockupObject(bucket, key, contentType) {
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(contentType)) return null;
+    const object = await bucket?.get(key);
+    if (!object) return null;
+    if (object.size > 5 * 1024 * 1024) {
+        await object.body.cancel().catch(() => {});
+        throw Object.assign(new Error('This mockup is too large for an inline preview.'), { code: 'PREVIEW_TOO_LARGE', status: 413 });
+    }
+    const bytes = new Uint8Array(await object.arrayBuffer());
+    return bytes.byteLength === object.size ? { contentType, bytes } : null;
+}
+
+async function readManualManifest(env, orderNumber, { strict = false } = {}) {
     const key = manualManifestKey(orderNumber);
     const obj = await env.PREVIEWS.get(key);
     if (!obj) {
@@ -1958,11 +2186,13 @@ async function readManualManifest(env, orderNumber) {
     }
     try {
         const manifest = JSON.parse(await obj.text());
+        if (strict && (String(manifest.orderNumber) !== orderNumber || !Array.isArray(manifest.assets))) throw new Error('Invalid manifest');
         return {
             orderNumber,
             assets: Array.isArray(manifest.assets) ? manifest.assets : [],
         };
     } catch (err) {
+        if (strict) throw Object.assign(new Error('The order-level mockup gallery could not be read.'), { code: 'SOURCE_UNAVAILABLE', status: 502 });
         return { orderNumber, assets: [] };
     }
 }
@@ -2275,6 +2505,7 @@ async function handleBlanksBatches(request, env, allowOrigin, reqAllowHeaders, i
                     const latest = await env.PREVIEWS.head(blanksBatchKey(batchId));
                     if (latest?.etag !== storageGuard.etag) throw new Error('REVIEW');
                     const read = await readProductionMetafield(env, member.orderId);
+                    let movedToPrint = false;
                     if (read.order.cancelledAt || read.order.displayFulfillmentStatus === 'FULFILLED' || read.state.stage === 'completed') throw new Error('REVIEW');
                     {
                         if (!['blanks_ordered','print'].includes(read.state.stage) || read.order.lineItems?.pageInfo?.hasNextPage) throw new Error('REVIEW');
@@ -2289,14 +2520,18 @@ async function handleBlanksBatches(request, env, allowOrigin, reqAllowHeaders, i
                         }
                         if (actual.size !== expected.size || [...expected].some(([key,qty])=>actual.get(key)!==qty)) throw new Error('REVIEW');
                         if (!read.state.readiness.blanksReady) {
-                        const inner = new Request(new URL('/order-manager/v1/orders/' + encodeURIComponent(member.orderId) + '/production', request.url),
-                            { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedVersion: read.state.revision,
-                              patch: { blanks_status: 1 }, idempotencyKey: 'material-apparel-' + crypto.randomUUID() }) });
-                        const saved = await handleV1ProductionPatch(inner,env,allowOrigin,reqAllowHeaders,identity);
-                        if (saved.status !== 200) throw new Error('REVIEW');
+                            const inner = new Request(new URL('/order-manager/v1/orders/' + encodeURIComponent(member.orderId) + '/production', request.url),
+                                { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedVersion: read.state.revision,
+                                  patch: { blanks_status: 1 }, idempotencyKey: 'material-apparel-' + crypto.randomUUID() }) });
+                            const receipt = body.moveReadyToPrint === true ? { kind: 'apparel', batch: result.batch, etag: storageGuard.etag } : null;
+                            const saved = await handleV1ProductionPatch(inner, env, allowOrigin, reqAllowHeaders, identity, receipt);
+                            if (saved.status !== 200) throw new Error('REVIEW');
+                            const confirmed = await saved.json();
+                            if (confirmed.production?.blanksStatus !== 1) throw new Error('REVIEW');
+                            movedToPrint = read.state.stage === 'blanks_ordered' && confirmed.production.stage === 'print';
                         }
                     }
-                    receiptResults.push({ orderId: member.orderId, name: member.name, outcome: 'in-hand' });
+                    receiptResults.push({ orderId: member.orderId, name: member.name, outcome: 'in-hand', movedToPrint });
                 } catch { receiptResults.push({ orderId: member.orderId, name: member.name, outcome: 'review', message: 'Receipt saved. Review changed order items, shelf pulls or readiness before marking this order In hand.' }); }
             }
             for (const member of result.batch.orders) {
@@ -3107,6 +3342,20 @@ const SHOPIFY_PREVIEW_ORDER_LINE_ITEMS_QUERY = `query PrintMOShopifyPreviewOrder
   }
 }`;
 
+const SHOPIFY_ORDER_LINE_CATALOG_FIELDS = `
+  product {
+    id
+    storefront: metafield(namespace: "custom", key: "partner_reference") { value }
+    blank: metafield(namespace: "printmo_setup", key: "source_product") { value }
+  }
+  variant {
+    id
+    blankVariant: metafield(namespace: "printmo_setup", key: "source_variant") {
+      reference { ... on ProductVariant { sku product { id } } }
+    }
+  }
+`;
+
 const ORDER_SUMMARIES_QUERY = `query PrintMOOrderSummaries($ids: [ID!]!) {
   nodes(ids: $ids) {
     ... on Order {
@@ -3124,7 +3373,7 @@ const ORDER_SUMMARIES_QUERY = `query PrintMOOrderSummaries($ids: [ID!]!) {
       lineItems(first: 25) {
         nodes {
           id sku title variantTitle quantity currentQuantity customAttributes { key value }
-          product { id }
+          ${SHOPIFY_ORDER_LINE_CATALOG_FIELDS}
           originalUnitPriceSet { shopMoney { amount currencyCode } }
         }
         pageInfo { hasNextPage endCursor }
@@ -3138,7 +3387,7 @@ const ORDER_LINE_ITEMS_QUERY = `query PrintMOOrderLineItems($id: ID!, $after: St
     lineItems(first: 25, after: $after) {
       nodes {
         id sku title variantTitle quantity currentQuantity customAttributes { key value }
-        product { id }
+        ${SHOPIFY_ORDER_LINE_CATALOG_FIELDS}
         originalUnitPriceSet { shopMoney { amount currencyCode } }
       }
       pageInfo { hasNextPage endCursor }
@@ -3173,7 +3422,7 @@ const ORDER_DETAIL_QUERY = `query PrintMOOrderDetail($id: ID!, $after: String) {
     lineItems(first: 25, after: $after) {
       nodes {
         id sku title variantTitle vendor quantity currentQuantity unfulfilledQuantity requiresShipping customAttributes { key value }
-        product { id }
+        ${SHOPIFY_ORDER_LINE_CATALOG_FIELDS}
         originalUnitPriceSet { shopMoney { amount currencyCode } } originalTotalSet { shopMoney { amount currencyCode } } totalDiscountSet { shopMoney { amount currencyCode } } priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount currencyCode } }
         discountAllocations { allocatedAmountSet { shopMoney { amount currencyCode } } }
         taxLines { title rate priceSet { shopMoney { amount currencyCode } } }
@@ -3188,7 +3437,7 @@ const ORDER_DETAIL_LINE_ITEMS_QUERY = `query PrintMOOrderDetailLineItems($id: ID
     lineItems(first: 25, after: $after) {
       nodes {
         id sku title variantTitle vendor quantity currentQuantity unfulfilledQuantity requiresShipping customAttributes { key value }
-        product { id }
+        ${SHOPIFY_ORDER_LINE_CATALOG_FIELDS}
         originalUnitPriceSet { shopMoney { amount currencyCode } } originalTotalSet { shopMoney { amount currencyCode } } totalDiscountSet { shopMoney { amount currencyCode } } priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount currencyCode } }
         discountAllocations { allocatedAmountSet { shopMoney { amount currencyCode } } }
         taxLines { title rate priceSet { shopMoney { amount currencyCode } } }
@@ -3228,7 +3477,7 @@ const BOOTSTRAP_ORDERS_QUERY = `query PrintMOBootstrapOrders($query: String!, $f
 const PRODUCTION_STAGES = new Set(['received', 'to_order', 'blanks_cart', 'blanks_ordered', 'print', 'completed']);
 const PRODUCTION_STATE_QUERY = `query PrintMOProductionState($id: ID!) {
   order(id: $id) {
-    id name createdAt updatedAt displayFulfillmentStatus cancelledAt closedAt
+    id name createdAt updatedAt displayFinancialStatus displayFulfillmentStatus cancelledAt closedAt
     lineItems(first: 50) {
       nodes {
         id sku title variantTitle quantity currentQuantity variant { id }
@@ -3238,6 +3487,12 @@ const PRODUCTION_STATE_QUERY = `query PrintMOProductionState($id: ID!) {
     metafield(namespace: "${PRODUCTION_METAFIELD_NAMESPACE}", key: "${PRODUCTION_METAFIELD_KEY}") {
       id namespace key type value compareDigest createdAt updatedAt
     }
+  }
+}`;
+const PRINT_BATCH_ORDER_QUERY = `query PrintMOPrintBatchOrder($id: ID!) {
+  order(id: $id) {
+    name displayFulfillmentStatus cancelledAt
+    metafield(namespace: "${PRODUCTION_METAFIELD_NAMESPACE}", key: "${PRODUCTION_METAFIELD_KEY}") { value }
   }
 }`;
 const PRODUCTION_STATE_MUTATION = `mutation PrintMOSetProductionState($metafields: [MetafieldsSetInput!]!) {
@@ -5975,6 +6230,20 @@ async function readProductionMetafield(env, gid, actor = 'system', graphQL = coo
     return { gid, order: data.order, ...parsed };
 }
 
+async function readPrintBatchOrder(env, gid) {
+    const result = await coordinatorGraphQL(env, PRINT_BATCH_ORDER_QUERY, { id: gid }, 'PrintMOPrintBatchOrder');
+    const { order } = requireShopifyData(result, 'PrintMOPrintBatchOrder');
+    if (!order) throw Object.assign(new Error('Shopify order not found.'), { code: 'ORDER_NOT_FOUND', status: 404 });
+    const { state } = parseProductionMetafield(order.metafield);
+    return {
+        name: order.name, version: state.revision, stage: state.stage,
+        eligible: !order.cancelledAt && order.displayFulfillmentStatus !== 'FULFILLED'
+            && !state.archivedAt && state.stage !== 'completed',
+        ordered: Boolean(state.readiness.printsOrdered), ready: Boolean(state.readiness.printsReady),
+        savedSheet: Boolean(state.printsOnSavedSheet),
+    };
+}
+
 function normalizeProductionPatch(patch) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
         throw Object.assign(new Error('Production patch must be an object.'), { code: 'INVALID_PATCH', status: 400 });
@@ -6472,7 +6741,9 @@ async function getShopifyAccessToken(env) {
 }
 
 async function performShopifyGraphQL(env, query, variables, operationName) {
-    if (operationName === "StorefrontSetupAccess") shopifyAccessTokenCache.delete(shopDomain(env));
+    if (operationName === "StorefrontSetupAccess" || operationName === "StorefrontLaunchAccess") {
+        shopifyAccessTokenCache.delete(shopDomain(env));
+    }
     const token = await getShopifyAccessToken(env);
     const headers = {
         'Content-Type': 'application/json',
@@ -6541,10 +6812,20 @@ function moneyValue(moneySet, fallbackCurrency) {
     return money ? { amount: String(money.amount), currencyCode: money.currencyCode || fallbackCurrency } : null;
 }
 
+function storefrontBlankSku(item) {
+    const blank = item.variant?.blankVariant?.reference;
+    const blankProductId = item.product?.blank?.value;
+    if (!item.product?.storefront?.value || !blankProductId || blank?.product?.id !== blankProductId) return null;
+    return blank.sku?.trim() || null;
+}
+
 function normalizeLineItem(item) {
+    const supplierSku = storefrontBlankSku(item);
     return {
         id: item.id,
         ...(item.product?.id ? { productId: item.product.id } : {}),
+        ...(item.variant?.id ? { variantId: item.variant.id } : {}),
+        ...(supplierSku ? { supplierSku } : {}),
         sku: item.sku || null,
         title: item.title || '',
         variantTitle: item.variantTitle || '',
@@ -6635,7 +6916,7 @@ async function productionGarmentCount(env, productionRead, graphQL = coordinator
     return garmentCountFromLineItems(lines.items, productionRead.state?.printEligibility);
 }
 
-function validatePrintablePatch(items, current, patch, next) {
+function validatePrintablePatch(items, patch, next) {
     if ('printPlacements' in patch) {
         const ids = new Set(items.map(item => item.id));
         for (const entry of Object.values(patch.printPlacements).filter(Boolean)) {
@@ -6647,11 +6928,6 @@ function validatePrintablePatch(items, current, patch, next) {
             }
         }
         normalizePrintPlacements(next.printPlacements, true);
-    }
-    if ('printedCount' in patch && next.printedCount > current.printedCount && !next.readiness.printsReady) {
-        throw Object.assign(new Error('Prints must be marked ready before recording printed pieces.'), {
-            code: 'PRINTS_NOT_READY', status: 409
-        });
     }
     if ('printEligibility' in patch) {
         const ids = new Set(items.map(item => item.id));
@@ -6832,6 +7108,11 @@ async function resolveDesignerSourceKey(env, candidate) {
     return matches[0] || null;
 }
 
+const activeDesignerArtworkSource = `(? <> '' OR NOT EXISTS (
+    SELECT 1 FROM order_artwork_source_overrides
+    WHERE shop_id = ? AND order_gid = ? AND role = ? AND source_key = ? AND (line_item_id = '' OR line_item_id = ?)
+))`;
+
 async function copyDesignerAsset(env, shopId, gid, candidate) {
     const db = requireOrderDb(env);
     const linkValues = {
@@ -6842,6 +7123,9 @@ async function copyDesignerAsset(env, shopId, gid, candidate) {
         previewKind: String(candidate.previewKind || ''),
         sourceKey: String(candidate.previewKey || '')
     };
+    const sourceGuard = [linkValues.previewKind, shopId, gid, linkValues.role, linkValues.sourceKey, linkValues.lineItemId];
+    const sourceAllowed = await db.prepare(`SELECT 1 AS allowed WHERE ${activeDesignerArtworkSource}`).bind(...sourceGuard).first();
+    if (!sourceAllowed) return { state: 'existing' };
     const existingLink = await db.prepare(`
       SELECT manifests.id
       FROM asset_manifest_links AS links
@@ -6887,7 +7171,7 @@ async function copyDesignerAsset(env, shopId, gid, candidate) {
     `).bind(shopId, gid, sha256, bytes.byteLength, contentType, linkValues.previewKind).first();
     const now = isoNow();
     if (existingBlob) {
-        await insertAssetManifestLink(db, existingBlob.id, linkValues, now);
+        await assetManifestLinkStatement(db, existingBlob.id, linkValues, now, sourceGuard).run();
         return { state: 'existing', assetId: existingBlob.id };
     }
 
@@ -6904,12 +7188,13 @@ async function copyDesignerAsset(env, shopId, gid, candidate) {
     const storedDigest = bytesToHex(await crypto.subtle.digest('SHA-256', storedBytes));
     if (storedDigest !== sha256) throw new Error(`Private R2 checksum verification failed for ${candidate.name}.`);
 
-    await db.prepare(`
+    const importManifest = db.prepare(`
       INSERT INTO asset_manifests (
         id, shop_id, order_gid, object_key, filename, content_type, byte_size,
         sha256, state, source_key, created_by, created_at, updated_at,
         line_item_id, design_ref, role, side, preview_kind
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'designer-studio-sync', ?, ?, ?, ?, ?, ?, ?)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'designer-studio-sync', ?, ?, ?, ?, ?, ?, ?
+      WHERE ${activeDesignerArtworkSource}
       ON CONFLICT(id) DO UPDATE SET
         object_key = excluded.object_key,
         filename = excluded.filename,
@@ -6928,17 +7213,22 @@ async function copyDesignerAsset(env, shopId, gid, candidate) {
     `).bind(
         assetId, shopId, gid, objectKey, candidate.name, contentType, bytes.byteLength,
         sha256, sourceKey, now, now, candidate.lineItemId, candidate.designRef,
-        candidate.role, candidate.side, linkValues.previewKind
-    ).run();
-    await insertAssetManifestLink(db, assetId, linkValues, now);
-    return { state: 'imported', assetId };
+        candidate.role, candidate.side, linkValues.previewKind, ...sourceGuard
+    );
+    const [written] = await db.batch([importManifest, assetManifestLinkStatement(db, assetId, linkValues, now, sourceGuard)]);
+    return written.meta?.changes ? { state: 'imported', assetId } : { state: 'existing' };
 }
 
-async function insertAssetManifestLink(db, assetId, values, createdAt = isoNow()) {
-    await db.prepare(`
+function insertAssetManifestLink(db, assetId, values, createdAt = isoNow()) {
+    return assetManifestLinkStatement(db, assetId, values, createdAt).run();
+}
+
+function assetManifestLinkStatement(db, assetId, values, createdAt, sourceGuard = []) {
+    return db.prepare(`
       INSERT OR IGNORE INTO asset_manifest_links (
         asset_id, line_item_id, design_ref, role, side, source_key, created_at, preview_kind
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?
+      ${sourceGuard.length ? `WHERE ${activeDesignerArtworkSource}` : ''}
     `).bind(
         assetId,
         String(values?.lineItemId || ''),
@@ -6947,8 +7237,9 @@ async function insertAssetManifestLink(db, assetId, values, createdAt = isoNow()
         String(values?.side || ''),
         String(values?.sourceKey || ''),
         createdAt,
-        String(values?.previewKind || '')
-    ).run();
+        String(values?.previewKind || ''),
+        ...sourceGuard
+    );
 }
 
 function manualDesignUploadMetadata(file, placement) {
@@ -7530,9 +7821,11 @@ function normalizePreviewDiscount(discount) {
 }
 
 function normalizePreviewLineItem(item, fallbackCurrency) {
+    const supplierSku = storefrontBlankSku(item);
     return {
         id: item.id,
         ...(item.product?.id ? { productId: item.product.id } : {}),
+        ...(supplierSku ? { supplierSku } : {}),
         variantId: item.variant?.id || null,
         sku: item.sku || null,
         title: item.title || '',
@@ -8323,9 +8616,6 @@ async function handleProviderProductionPatch(request, env, orderKey, allowOrigin
     }
     const currentRead = await readProviderOrder(env, orderKey);
     const current = currentRead.record.production;
-    if ('printedCount' in patch && patch.printedCount > current.printedCount && !current.readiness.printsReady && !patch.printsStatus) {
-        return v1Error({ code: 'PRINTS_NOT_READY', message: 'Prints must be marked ready before recording printed pieces.' }, allowOrigin, reqAllowHeaders, 409);
-    }
     const garmentCount = providerGarmentCount(currentRead.record.contract, current);
     if (!('printEligibility' in patch) && 'printedCount' in patch && patch.printedCount > garmentCount) {
         await db.prepare(`
@@ -8336,7 +8626,9 @@ async function handleProviderProductionPatch(request, env, orderKey, allowOrigin
         return v1Error({
             code: 'INVALID_PRINTED_COUNT',
             message: `Printed count cannot exceed the current printable piece count of ${garmentCount}.`
-        }, allowOrigin, reqAllowHeaders, 400);
+        }, allowOrigin, reqAllowHeaders, 400, {
+            current: productionForClient(orderKey, current, null, [], garmentCount)
+        });
     }
     if (current.lastMutationId === requestRow.id) {
         const repaired = await completeProviderMutation(env, shop.id, requestRow, currentRead.record, current, patch);
@@ -8352,7 +8644,7 @@ async function handleProviderProductionPatch(request, env, orderKey, allowOrigin
         });
     }
     const next = applyProductionPatch(current, patch, actor, requestRow.id);
-    validatePrintablePatch(currentRead.record.contract?.commerce?.lineItems || [], current, patch, next);
+    validatePrintablePatch(currentRead.record.contract?.commerce?.lineItems || [], patch, next);
     const saved = await db.prepare(`
       UPDATE provider_production_state
       SET revision = ?, last_mutation_id = ?, state_json = ?, updated_at = ?
@@ -8631,7 +8923,35 @@ async function d1FinalizeProductionMutation(env, shopId, requestRow, gid, state,
     return JSON.parse(resultJson);
 }
 
-async function handleV1ProductionPatch(request, env, allowOrigin, reqAllowHeaders, identity) {
+// Receipt is an internal argument from the two verified batch actions only.
+// Never infer a production transition from carrier updates or a normal client patch.
+async function confirmedReceiptCanMove(env, shopId, current, receipt, patch) {
+    if (!receipt || !receiptCanAdvance(current, receipt.kind, patch)) return false;
+    try {
+        const { gid, state, countLineItems } = current;
+        if (countLineItems.some(item => state.printEligibility[item.id] === true && !isBatchGarmentItem(item))) return false;
+        if (!garmentCountFromLineItems(countLineItems, state.printEligibility)) return false;
+        const { batches } = await readBlanksBatchIndex(env);
+        const linked = batches.filter(entry => entry.orderIds?.includes(gid));
+        if (linked.length !== 1 || !linked[0].id) return false;
+        const id = linked[0].id;
+        const record = receipt.kind === 'apparel' ? receipt : await env.PREVIEWS.get(blanksBatchKey(id));
+        if (!record?.etag) return false;
+        const batch = receipt.kind === 'apparel' ? receipt.batch : JSON.parse(await record.text());
+        if (!batch || batch.id !== id || batch.canonicalReceiptRequired !== true) return false;
+        if (receipt.kind === 'prints' && batch.orders.find(order => order.orderId === gid)?.canonicalReceiptState !== 'in-hand') return false;
+        const claims = shelfEnabled(env) ? (await requireOrderDb(env).prepare(
+            'SELECT line_item_gid, variant_gid, sku, qty, pulled_qty FROM shelf_claims WHERE shop_id = ? AND order_gid = ? AND qty > 0'
+        ).bind(shopId, gid).all()).results : [];
+        if (!receiptMatchesLines(batch, gid, countLineItems, claims, isBatchGarmentItem)) return false;
+        return (await env.PREVIEWS.head(blanksBatchKey(id)))?.etag === record.etag;
+    } catch {
+        // A missing or stale manifest must not block recording a physical receipt.
+        return false;
+    }
+}
+
+async function handleV1ProductionPatch(request, env, allowOrigin, reqAllowHeaders, identity, receipt = null) {
     try {
         const orderIdentity = orderIdentityFromV1Path(new URL(request.url).pathname);
         if (!orderIdentity) return v1Error({ code: 'INVALID_ORDER_ID', message: 'Invalid order identity' }, allowOrigin, reqAllowHeaders, 400);
@@ -8690,7 +9010,9 @@ async function handleV1ProductionPatch(request, env, allowOrigin, reqAllowHeader
             return v1Error({
                 code: 'INVALID_PRINTED_COUNT',
                 message: `Printed count cannot exceed the current printable piece count of ${garmentCount}.`
-            }, allowOrigin, reqAllowHeaders, 400);
+            }, allowOrigin, reqAllowHeaders, 400, {
+                current: productionForClient(gid, current.state, current.compareDigest, [], garmentCount)
+            });
         }
         if (current.state.lastMutationId === requestRow.id) {
             const assets = await d1AssetsForOrder(env, shop.id, gid);
@@ -8721,8 +9043,9 @@ async function handleV1ProductionPatch(request, env, allowOrigin, reqAllowHeader
                 }, allowOrigin, reqAllowHeaders, 400);
             }
         }
+        if (await confirmedReceiptCanMove(env, shop.id, current, receipt, patch)) patch.stage = 'print';
         const nextState = applyProductionPatch(current.state, patch, actor, requestRow.id);
-        garmentCount = validatePrintablePatch(current.countLineItems, current.state, patch, nextState);
+        garmentCount = validatePrintablePatch(current.countLineItems, patch, nextState);
         const saved = await setProductionMetafield(env, gid, nextState, current.compareDigest);
         const assets = await d1AssetsForOrder(env, shop.id, gid);
         const production = productionForClient(gid, saved.state, saved.compareDigest, assets, garmentCount);
@@ -9198,8 +9521,14 @@ function supplierSourcesWithShelfClaims(rows, claims = []) {
                 throw Object.assign(new Error('Shelf claim no longer matches the order'), { code: 'SHELF_ORDER_STALE', status: 409 });
             const qty = total - (claim?.qty || 0);
             if (!sku || !Number.isSafeInteger(qty) || qty <= 0) continue;
+            const storefrontSku = /^SF-[A-Z0-9]+-[A-Z0-9]+-.+$/i.test(sku);
+            const supplierSku = storefrontSku ? String(item.supplierSku || '').trim() : sku;
+            if (!supplierSku || (storefrontSku && /^SF-/i.test(supplierSku))) {
+                throw Object.assign(new Error('A storefront garment is missing its catalog blank SKU. Verify the variant link and refresh the order before sending the batch.'),
+                    { code: 'STOREFRONT_SUPPLIER_SKU_UNRESOLVED', status: 409 });
+            }
             sources.push({ orderId: row.order_gid, orderName,
-                lineItemId: String(item?.id || '').trim() || null, sku,
+                lineItemId: String(item?.id || '').trim() || null, sku: supplierSku,
                 title: String(item?.title || 'Garment').trim().slice(0, 160),
                 variantTitle: String(item?.variantTitle || '').trim().slice(0, 160), qty });
         }
@@ -9486,6 +9815,18 @@ async function handleV1BatchCommit(request, env, allowOrigin, reqAllowHeaders, i
     } catch (error) {
         return v1Error(error.body?.error || error, allowOrigin, reqAllowHeaders, error.status || 500, error.body || (error.batchId ? { batchId: error.batchId } : undefined));
     }
+}
+
+function matchAssetReadPath(pathname) {
+    return /^\/order-manager\/v1\/assets\/([^/]+)\/read(?:\/([^/]+))?$/.exec(pathname);
+}
+
+function assetDownloadFilename(filename) {
+    return String(filename || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/, '') || 'Design file';
+}
+
+function signedAssetReadUrl(assetId, filename, ticket) {
+    return `/order-manager/v1/assets/${encodeURIComponent(assetId)}/read/${encodeURIComponent(assetDownloadFilename(filename))}?ticket=${encodeURIComponent(ticket)}`;
 }
 
 function assetIdFromPath(pathname) {
@@ -10026,7 +10367,7 @@ async function handleV1AssetReadTicket(request, env, allowOrigin, reqAllowHeader
         const assetId = assetIdFromPath(new URL(request.url).pathname);
         const shop = await d1Shop(env);
         let asset = await requireOrderDb(env).prepare(`
-          SELECT id
+          SELECT id, filename
           FROM asset_manifests
           WHERE id = ? AND shop_id = ? AND state = 'active'
         `).bind(assetId, shop.id).first();
@@ -10035,7 +10376,7 @@ async function handleV1AssetReadTicket(request, env, allowOrigin, reqAllowHeader
             return v1Error({ code: 'ASSET_NOT_FOUND', message: 'Asset manifest was not found.' }, allowOrigin, reqAllowHeaders, 404);
         }
         const ticket = await signAssetTicket({ assetId, exp: Math.floor(Date.now() / 1000) + 60 }, env);
-        return jsonResponse({ assetId, url: `/order-manager/v1/assets/${encodeURIComponent(assetId)}/read?ticket=${encodeURIComponent(ticket)}`, expiresIn: 60 }, allowOrigin, reqAllowHeaders);
+        return jsonResponse({ assetId, url: signedAssetReadUrl(assetId, asset.filename, ticket), expiresIn: 60 }, allowOrigin, reqAllowHeaders);
     } catch (error) {
         return v1Error(error, allowOrigin, reqAllowHeaders, error.status || 500);
     }
@@ -10044,18 +10385,25 @@ async function handleV1AssetReadTicket(request, env, allowOrigin, reqAllowHeader
 async function handleV1AssetRead(request, env, allowOrigin, reqAllowHeaders) {
     try {
         const url = new URL(request.url);
-        const assetId = assetIdFromPath(url.pathname);
+        const [, encodedAssetId, encodedFilename] = matchAssetReadPath(url.pathname);
+        const assetId = decodeURIComponent(encodedAssetId);
         const ticket = await verifyAssetTicket(url.searchParams.get('ticket'), env);
         if (!ticket || ticket.assetId !== assetId) return v1Error({ code: 'INVALID_ASSET_TICKET', message: 'Asset ticket is invalid or expired' }, allowOrigin, reqAllowHeaders, 401);
         if (!env.R2_BUCKET) return v1Error({ code: 'R2_NOT_CONFIGURED', message: 'Private artwork storage is not configured' }, allowOrigin, reqAllowHeaders, 503);
         const shop = await d1Shop(env);
         let asset = await requireOrderDb(env).prepare(`
-          SELECT object_key
+          SELECT object_key, filename
           FROM asset_manifests
           WHERE id = ? AND shop_id = ? AND state = 'active'
         `).bind(assetId, shop.id).first();
         if (!asset && env.DRAFT_ORDERS_ENABLED === '1') asset = await draftOrderService(env).findAsset(assetId);
         if (!asset) return v1Error({ code: 'ASSET_NOT_FOUND', message: 'Asset manifest was not found' }, allowOrigin, reqAllowHeaders, 404);
+        // The path suffix lets external drop targets recover the saved name.
+        // It does not select the object or replace the signed authorization.
+        const filename = assetDownloadFilename(asset.filename);
+        if (encodedFilename && decodeURIComponent(encodedFilename) !== filename) {
+            return v1Error({ code: 'ASSET_NOT_FOUND', message: 'Asset filename was not found' }, allowOrigin, reqAllowHeaders, 404);
+        }
         const object = await env.R2_BUCKET.get(asset.object_key);
         if (!object) return v1Error({ code: 'ASSET_NOT_FOUND', message: 'Asset object was not found' }, allowOrigin, reqAllowHeaders, 404);
         const headers = new Headers();
@@ -10070,6 +10418,12 @@ async function handleV1AssetRead(request, env, allowOrigin, reqAllowHeaders) {
             headers.set('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
         }
         for (const [key, value] of Object.entries(corsHeaders(allowOrigin, reqAllowHeaders))) headers.set(key, value);
+        if (encodedFilename) {
+            const displayFilename = encodeURIComponent(filename).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
+            const fallbackFilename = filename.replace(/[^\x20-\x7e]/g, '_');
+            headers.set('Content-Disposition', `inline; filename="${fallbackFilename}"; filename*=UTF-8''${displayFilename}`);
+            headers.set('Access-Control-Expose-Headers', 'Content-Disposition');
+        }
         return new Response(object.body, { headers });
     } catch (error) {
         return v1Error(error, allowOrigin, reqAllowHeaders, error.status || 500);
@@ -10166,7 +10520,7 @@ async function handleV1AssetReadTickets(request, env, allowOrigin, reqAllowHeade
         const shop = await d1Shop(env);
         const placeholders = assetIds.map(() => '?').join(', ');
         const result = await requireOrderDb(env).prepare(`
-          SELECT id
+          SELECT id, filename
           FROM asset_manifests
           WHERE shop_id = ? AND state = 'active' AND id IN (${placeholders})
         `).bind(shop.id, ...assetIds).all();
@@ -10174,9 +10528,7 @@ async function handleV1AssetReadTickets(request, env, allowOrigin, reqAllowHeade
         const exp = Math.floor(Date.now() / 1000) + expiresIn;
         const tickets = await Promise.all((result.results || []).map(async asset => ({
             assetId: asset.id,
-            url: `/order-manager/v1/assets/${encodeURIComponent(asset.id)}/read?ticket=${encodeURIComponent(
-                await signAssetTicket({ assetId: asset.id, exp }, env)
-            )}`,
+            url: signedAssetReadUrl(asset.id, asset.filename, await signAssetTicket({ assetId: asset.id, exp }, env)),
             expiresIn
         })));
         return jsonResponse({ tickets }, allowOrigin, reqAllowHeaders);

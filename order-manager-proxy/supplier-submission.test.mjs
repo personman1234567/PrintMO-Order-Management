@@ -12,7 +12,7 @@ globalThis.crypto ||= webcrypto;
 const root = path.dirname(fileURLToPath(import.meta.url));
 const workerSource = fs.readFileSync(path.join(root, 'worker.js'), 'utf8').replace(/from '(\.\/[^']+)'/g,
   (_, relative) => `from '${pathToFileURL(path.join(root, relative)).href}'`);
-const worker = await import(`data:text/javascript;base64,${Buffer.from(workerSource+'\nexport { handleV1BatchCommit };').toString('base64')}`);
+const worker = await import(`data:text/javascript;base64,${Buffer.from(workerSource+'\nexport { handleV1BatchCommit, supplierStatusSnapshot, syncSupplierOrderStatuses, handleBlanksBatches, blanksBatchKey, BLANKS_BATCH_INDEX_KEY, SUPPLIER_STATUS_PREFIX };').toString('base64')}`);
 const schema = fs.readdirSync(path.join(root, 'migrations')).filter(name => /^\d+.*\.sql$/.test(name)).sort()
   .map(name => fs.readFileSync(path.join(root, 'migrations', name), 'utf8')).join('\n');
 function database() {
@@ -256,6 +256,31 @@ test('only the exact artwork service is excluded; physical PM products remain',(
   assert.deepEqual(worker.supplierLinesFromProjectionRows(rows),[{sku:'PM-PHYSICAL',qty:2}]);
 });
 
+test('storefront garments use the SKU of their linked catalog variant in supplier batches', async () => {
+  const storefront = { value: 'gid://shopify/Metaobject/3' };
+  const blank = { value: 'gid://shopify/Product/1' };
+  const linked = { sku: '0012345', product: { id: blank.value } };
+  const finishedSku = 'SF-BLORP-CORE-0012345';
+  const finished = { id: 'L1', sku: finishedSku, quantity: 2, currentQuantity: 2,
+    product: { id: 'gid://shopify/Product/2', storefront, blank },
+    variant: { id: 'gid://shopify/ProductVariant/4', blankVariant: { reference: linked } } };
+  const catalog = { id: 'L2', sku: linked.sku, quantity: 1, currentQuantity: 1,
+    product: { id: blank.value } };
+  const row = async line => {
+    const summary = await worker.normalizeShopifySummary({}, { id: 'O', lineItems: { nodes: [line, catalog] } });
+    return { order_gid: 'O', commerce_json: JSON.stringify(summary) };
+  };
+  const projection = await row(finished);
+  assert.equal(JSON.parse(projection.commerce_json).commerce.lineItems[0].sku, finishedSku);
+  assert.deepEqual(worker.supplierLinesFromProjectionRows([projection]), [{ sku: linked.sku, qty: 3 }]);
+  assert.deepEqual(worker.supplierLineSourcesFromProjectionRows([projection]).map(line => line.sku), [linked.sku, linked.sku]);
+  for (const reference of [null, { ...linked, product: { id: 'gid://shopify/Product/99' } }]) {
+    const unresolved = await row({ ...finished, variant: { ...finished.variant, blankVariant: { reference } } });
+    assert.throws(() => worker.supplierLinesFromProjectionRows([unresolved]),
+      error => error.code === 'STOREFRONT_SUPPLIER_SKU_UNRESOLVED');
+  }
+});
+
 test('atomic existing-attempt claim protects simultaneous fresh keys and genuine unknown demand',async()=>{
   const {db}=await setup(),sources=[source('etsy:1:1')];await attempt(db,'C1','prepared',sources);await attempt(db,'C2','prepared',sources);
   const results=await Promise.allSettled([claim(db,'C1',sources),claim(db,'C2',sources)]);assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
@@ -343,6 +368,100 @@ test('a real ambiguous earlier POST blocks without mixing its two units into the
  assert.equal(report.lineResults.length,0);assert.equal(report.previousResults[0].acceptedLines[0].acceptedQty,2);assert.equal(report.supplierRequestSent,false);
  const unrelated=[source('etsy:1:3000','NEW')];await attempt(db,'unrelated-current','prepared',unrelated);await claim(db,'unrelated-current',unrelated);
  assert.equal((await db.prepare("SELECT response_json FROM batches WHERE id='real-unknown'").first()).response_json,JSON.stringify(saved));
+});
+
+function shipmentFixture() {
+  const invoice = (invoiceNumber, sku, qtyShipped) => ({
+    invoiceNumber, warehouse: 'TX', state: 'in_transit', totalBoxes: 1, linesComplete: true,
+    lines: [{ sku, qtyOrdered: qtyShipped, qtyShipped, price: 'private' }],
+  });
+  const box = (invoiceNumber, trackingNumber, sku, qtyShipped) => ({
+    invoiceNumber, trackingNumber, boxNumber: '1', warehouse: 'TX', checkpoint: 'In transit',
+    recipient: 'private', lines: [{ sku, qtyShipped, skuID: 1, customer: 'private', price: 'private' }],
+  });
+  return {
+    orderNumber: '70300001', state: 'in_transit', observedAt: new Date().toISOString(),
+    totalBoxes: 2, boxLinesComplete: true, linesComplete: true, account: 'private',
+    invoices: [invoice('200', 'SKU-A', 2), invoice('300', 'SKU-B', 3)],
+    boxes: [box('300', 'UPS-B', 'SKU-B', 3), box('200', 'UPS-A', 'SKU-A', 2)],
+  };
+}
+
+test('supplier status caches only reconciled SKU quantities per carton, without invoice lines or unrelated fields', () => {
+  const item = shipmentFixture();
+  const status = worker.supplierStatusSnapshot(item, now);
+  assert.equal(status.boxLinesComplete, true);
+  assert.deepEqual(status.boxes.map(box => box.lines), [[{ sku: 'SKU-B', qtyShipped: 3 }], [{ sku: 'SKU-A', qtyShipped: 2 }]]);
+  assert.equal(status.invoices[0].warehouse, 'TX');
+  assert.equal(status.boxes[0].checkpoint, 'In transit');
+  assert.equal(status.invoices[0].lines, undefined);
+  assert.doesNotMatch(JSON.stringify(status), /private|skuID/);
+  assert.equal(item.invoices[0].lines[0].qtyShipped, 2, 'explicit purchase review still has invoice lines');
+});
+
+test('ambiguous, incomplete or oversized carton contents are discarded together without discarding tracking', () => {
+  for (const change of [
+    item => delete item.boxLinesComplete,
+    item => item.boxLinesComplete = false,
+    item => item.totalBoxes = 3,
+    item => item.invoices[0].totalBoxes = 2,
+    item => item.invoices[0].invoiceNumber = '300',
+    item => item.boxes[1].invoiceNumber = '300',
+    item => item.boxes[0].lines[0].qtyShipped = 2,
+    item => item.boxes[0].lines[0].qtyShipped = 3.5,
+    item => item.boxes[1].lines[0].sku = 'sku-a',
+    item => item.boxes[0].lines[0].sku = item.invoices[1].lines[0].sku = 'x'.repeat(121),
+    item => item.boxes[0].lines = [],
+    item => item.boxes[0].lines = Array(251).fill({ sku: 'SKU-B', qtyShipped: 1 }),
+    item => item.invoices[0].lines[0].qtyOrdered = 1,
+    item => {
+      item.invoices[1].totalBoxes++;
+      item.totalBoxes++;
+      item.boxes[0].lines[0].qtyShipped = 2;
+      item.boxes.push({ ...item.boxes[0], boxNumber: '01', lines: [{ sku: 'SKU-B', qtyShipped: 1 }] });
+    },
+  ]) {
+    const item = shipmentFixture();
+    change(item);
+    const status = worker.supplierStatusSnapshot(item, now);
+    assert.equal(status.boxLinesComplete, false, String(change));
+    assert.equal(status.boxes[0].trackingNumber, 'UPS-B');
+    assert.ok(status.boxes.every(box => !('lines' in box)));
+    assert.ok(status.invoices.every(invoice => !('lines' in invoice)));
+  }
+});
+
+test('legacy shipment refresh updates the index and detail once without touching the receiving record', async t => {
+  const item = shipmentFixture(), id = 'legacy-shipment';
+  const batch = { id, supplierOrderNumber: item.orderNumber, missingGarments: 5, receivedGarments: 0 };
+  const statusKey = worker.SUPPLIER_STATUS_PREFIX + item.orderNumber + '.json';
+  const objects = new Map([
+    [worker.BLANKS_BATCH_INDEX_KEY, JSON.stringify({ batches: [batch] })],
+    [worker.blanksBatchKey(id), JSON.stringify(batch)],
+    [statusKey, JSON.stringify({ orderNumber: item.orderNumber, observedAt: item.observedAt, state: 'in_transit' })],
+  ]);
+  const writes = [];
+  const env = { UPSTREAM_BASE: 'https://supplier.synthetic.invalid', ORDER_MANAGER_ADMIN_KEY: 'synthetic', PREVIEWS: {
+    get: async key => objects.has(key) ? { text: async () => objects.get(key) } : null,
+    put: async (key, value) => { writes.push(key); objects.set(key, value); },
+  } };
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, env.UPSTREAM_BASE + '/order-manager/v1/supplier/ss/order-status?orders=' + item.orderNumber);
+    return Response.json({ items: [item] });
+  });
+  assert.equal((await worker.syncSupplierOrderStatuses(env)).checked, 1);
+  assert.equal((await worker.syncSupplierOrderStatuses(env, [item.orderNumber])).checked, 0);
+  assert.deepEqual(writes, [statusKey]);
+  assert.doesNotMatch(objects.get(statusKey), /private/);
+  for (const suffix of ['', '?id=' + id]) {
+    const request = new Request('https://worker.test/order-manager/blanks-batches' + suffix);
+    const result = await (await worker.handleBlanksBatches(request, env, '*', 'Content-Type')).json();
+    const row = result.batch || result.batches[0];
+    assert.equal(row.receivedGarments, 0);
+    assert.equal(row.supplierStatus.items[0].boxLinesComplete, true);
+    assert.deepEqual(row.supplierStatus.items[0].boxes[0].lines, [{ sku: 'SKU-B', qtyShipped: 3 }]);
+    assert.equal(row.supplierStatus.items[0].invoices[0].lines, undefined);
+  }
 });
 
 test('saved-sheet tracking retires on ordered or in-hand while independent readiness and supplier history survive',()=>{

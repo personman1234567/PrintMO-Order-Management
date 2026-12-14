@@ -56,7 +56,7 @@ flowchart LR
   - Keeps Render/Redis calls behind explicitly named legacy or migration routes during acceptance.
   - Handled via `scripts/prepare-cloudflare-pages-upload.sh`.
 
-The prepared Cloudflare Pages artifact injects the public Shopify client ID, hashes its asset URLs, and records a release marker in the output HTML. Root `renderer.js` is copied into the artifact only; preparation must never rewrite the tracked `order-manager-web/renderer.js` fallback. Source HTML intentionally contains a placeholder and must not be deployed without `npm run prepare:cloudflare`.
+The prepared Cloudflare Pages artifact injects the public Shopify client ID, hashes its asset URLs, and records a release marker in the output HTML. Root `renderer.js` is copied into the artifact only; preparation must never rewrite the tracked `order-manager-web/renderer.js` fallback. Source HTML intentionally contains a placeholder and must be packaged before publishing. For production, set `SHOPIFY_API_KEY` for the deploy command to the public client ID verified against the deployed Worker and `order-manager-proxy/shopify.app.toml`. A local `.env` can contain a different Shopify app's public ID.
 
 For Pages publishing, `npm run prepare:cloudflare` only creates a local artifact. Use `npm run repo -- deploy cloudflare -- --production` for the live site or `npm run repo -- deploy cloudflare -- --preview <branch>` for a preview. The deployment command verifies the marker from its target before reporting success.
 
@@ -273,15 +273,29 @@ read restarts it without allowing the obsolete response to report completion.
 Routine polling never reopens the startup cover. Source changes release owned
 queue gates, preserving the isolated Legacy controls.
 
-#### Storefront setup workspace
+#### Browse Templates
+
+Open **Menu → Browse Templates** on desktop or **More → Browse Templates** on mobile. The workspace uses the private **Designer Testing 2** catalog. Choose the featured collection, banner heading and Shopify Files image, collection order, and featured designs. Save draft changes, preview at desktop or phone width, publish, or restore the previous published menu. Scheduled banners use Central Time and one active date window. Their labels use the banner heading or featured collection plus the start date. If a campaign should use a collection’s built-in title and artwork, enable the heading and image overrides and leave those fields blank. The default menu returns when the window ends.
+
+Publishing uses the authenticated Order Manager Worker and its private Template Pilot binding. The Template Pilot keeps menu versions and checks the existing shopper release for available placements.
+
+### Storefront setup workspace
 
 **Live November 12, 2026:** Menu → Storefronts (desktop), More → Storefronts (phone). Manage storefront opens a compact task home: Appearance, Products, Reports and Contact & notes. Reports opens its generator directly. There are no decorative branding-status badges. **Save appearance updates that owner's existing Shopify branding independently of products.** Existing product edits save in place; Add product creates an unpublished product under the same branding. Add storefront creates draft branding/unpublished collection and opens this same interface. Earlier saved work remains available.
 
 The [management continuation](../future-plans/storefront-setup-workspace-plan.md#current-continuation-state) owns exact capabilities, API/persistence/retry contracts, tests and release evidence. [Management](../../../order-manager-proxy/storefront-management.mjs) binds real partner/collection identity; the original setup/execution services supply catalog reads, unfinished product work, READY staged uploads and draft creation. Migration 0018 adds registry/source links/receipts separately from orders. App Bridge auth, expected-version checks, scoped leases and idempotent partial recovery protect saves. The controller/CSS remain lazy and Shopify-source-only. The mobile editor uses one scroll body and a separate compact save row above app navigation; the shell owns safe-area spacing.
 
-Current shop access is enabled; future installations use Enable Shopify access for optional product/metaobject/definition/file scopes. Source variants, prices, owner links and files are revalidated before writes. Existing ACTIVE appearance/products change only on their explicit Save action; product status is preserved. New products stay DRAFT. New-store branding/collections remain unpublished. No publication, report sending, bills, payments or owner portal exists. Contact notes never hold bank/tax credentials.
+Current shop access is enabled; future installations use Enable Shopify access for optional product/metaobject/definition/file scopes. Source variants, prices, owner links and files are revalidated before writes. Existing ACTIVE appearance/products change only on their explicit Save action; product status is preserved. New products start as drafts and new-store branding and collections start unpublished. Report sending, bills and payments use their existing workflows. Contact notes never hold bank/tax credentials.
 
 Dallas live API and actual embedded Appearance save/restoration passed. New Dallas merchandise stayed DRAFT, reused original branding, preserved SKU and could be edited in place. Registered owners and newly created source links feed reporting; historical Dallas still reconciles. Physical-phone, shipping/inventory and new-owner launch acceptance remain separate. Run `npm run test:storefront-management`; use setup checks when changing its reused product tools.
+
+#### Storefront launch
+
+After deployment, **Manage storefront → Launch** records the approved layout for the exact storefront. Choose the approved standard grid or enter the expected rows in order. Review the launch merchandise and confirm approval, production readiness, and authorization already on record. **Publish** reads Shopify again and returns any specific gaps. It verifies the approved Shopify branding, products, and collection on Online Store. If publication stops partway through, review the reported Shopify state and retry from Launch.
+
+A public storefront stays **Published, verification pending** until the operator records desktop and mobile, variant selection, cart, checkout, and shipping checks. This also applies when the owner publishes in Shopify Admin for recovery. Use the same launch checks for quiet launches. The [Print-MO launch checklist](<G:/My Drive/Print-MO/Brain/runbooks/partner-storefront-launch.md#before-you-publish>) owns the operator workflow.
+
+Publish uses the app's optional Shopify publication access. Configure the app release with the optional scope before the owner grants it through Shopify Admin. Existing human Shopify access is unaffected.
 
 #### Storefront Reports workspace
 
@@ -611,7 +625,9 @@ full price. Browser flags, titles and print quantities cannot establish eligibil
 Quantity-aware quotes call Shopify's non-persisting `draftOrderCalculate` and
 return gross, discount and net USD merchandise subtotals. The same server-verified
 base-price overrides and line discounts are used for draft creation. Automatic
-discounts, supplied codes and checkout code entry are disabled on these drafts.
+discounts and pre-applied promotion codes are disabled on these drafts. New
+ordinary Studio checkouts allow shoppers to enter eligible codes in Shopify.
+Staff-prepared checkouts and the isolated merchandise proof keep code entry disabled.
 Shipping and tax remain checkout calculations. Direct checkout does not merge the
 storefront cart, and ordinary Add to cart/Designer discounts are unchanged.
 
@@ -806,7 +822,10 @@ desktop layout preferences are not overwritten. Updates stay in the current
 list. Existing purchasing, receiving, planning and full detail remain available.
 Acknowledged production saves and conflict reconciliation
 merge by provider/order identity into the displayed snapshot immediately; older
-queue revisions cannot rewind them. Representative workflow acceptance remains
+queue revisions cannot rewind them. The previous order lookup stays available
+while a new queue loads. Print progress keeps pending counts on the order and
+retries an unconfirmed write with the original idempotency key. Representative
+workflow acceptance remains
 tracked in the staged list plan.
 
 The desktop candidate dashboard keeps Board/List in the workspace drawer

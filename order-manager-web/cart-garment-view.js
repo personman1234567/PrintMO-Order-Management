@@ -10,6 +10,7 @@
   const enabled = () => document.body.dataset.orderSource === 'shopify';
   const orders = () => window.getOrderManagerBoardSnapshot?.() || [];
   const selected = () => orders().filter(order => order._candidate && order.status === 'blanks' && !Number(order.blanksOrdered)
+    && window.OrderBoardModel?.matchesOrderSource?.(order) !== false
     && (typeof orderIsVisibleOnOperationalBoard !== 'function' || orderIsVisibleOnOperationalBoard(order)));
   const el = (tag, copy, className) => { const node = document.createElement(tag); if (copy != null) node.textContent = copy; if (className) node.className = className; return node; };
   function save() { try { localStorage.setItem(storageKey, JSON.stringify({ layout, grouping })); } catch (_) { /* Optional device preference. */ } }
@@ -86,13 +87,16 @@
     status.textContent = `${current.expected} ${current.unresolved ? 'known ' : ''}for S&S · ${current.orderCount} ${current.orderCount === 1 ? 'order' : 'orders'}${current.shelf ? ` · ${current.shelf} from shelf` : ''}${current.unresolved ? ` · ${current.unresolved} unresolved` : ''}`;
     content.setAttribute('aria-busy', String(loading));
     retry.hidden = !current.issues.some(line => line.reason === 'Shelf allocation unavailable');
-    const next = JSON.stringify([grouping, selected().map(order => [model.orderKey(order), model.fingerprint(order), cached(order)])]);
+    const source = window.OrderBoardModel?.sourceFilter?.get() || 'all';
+    const next = JSON.stringify([source, grouping, selected().map(order => [model.orderKey(order), model.fingerprint(order), cached(order)])]);
     if (next !== signature) {
       const focused = content.contains(document.activeElement) ? document.activeElement?.dataset.cartFocus : null;
       signature = next; const scroll = content.scrollTop;
       const fragment = document.createDocumentFragment();
-      if (!current.rows.length) fragment.append(el('p', current.orderCount ? 'No garment requirements in these orders.' : 'No orders in cart. Garments appear here as orders enter In Cart.', 'cart-garment-empty'));
-      else if (grouping === 'garment') fragment.append(table(current.rows, 'garment'));
+      if (!current.rows.length) {
+        const empty = source === 'all' ? 'No orders in cart. Garments appear here as orders enter In Cart.' : 'No orders in cart match this source.';
+        fragment.append(el('p', current.orderCount ? 'No garment requirements in these orders.' : empty, 'cart-garment-empty'));
+      } else if (grouping === 'garment') fragment.append(table(current.rows, 'garment'));
       else current.groups.forEach(group => {
         const block = el('section', null, 'cart-order-group'), heading = el('h3');
         heading.append(el('strong', group.number), el('span', group.customer));

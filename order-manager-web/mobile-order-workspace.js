@@ -8,7 +8,8 @@
     const enabled = () => media.matches && document.body.dataset.orderSource === 'shopify'
       && new URLSearchParams(location.search).get('printmo_list_preview') !== '0';
     let storage; try { storage = localStorage; } catch { /* Optional preferences. */ }
-    const state = model.create(storage), records = new Map();
+    const state = model.create(storage, board.sourceFilter), records = new Map();
+    const progressDrafts = new Map();
     let area = 'orders', selected = new Set(), selectionMode = false, busy = false, frame = 0;
     let editor = null, origin = null, pendingLeave = null, previousEnabled = false;
     let currentRows = [], lastResults = [], restoredScroll = false, returnFocus = null;
@@ -72,7 +73,7 @@
     discard.content.append(discardCopy, button('Stay here', () => { pendingLeave = null; discard.dialog.close(); }),
       button('Discard changes', () => { const proceed = pendingLeave; pendingLeave = null; editor = null; discard.dialog.close(); render(); proceed?.(); }));
     function announce(copy, error = false) { feedback.hidden = !copy; feedback.textContent = copy; feedback.classList.toggle('mw-error', error); }
-    const dirty = () => editor && String(editor.value) !== String(editor.original);
+    const dirty = () => editor && !editor.submitted && String(editor.value) !== String(editor.baseCount);
     function guard(proceed) {
       if (!enabled()) return true;
       if (busy || list.workflowState().busy || list.workflowState().reviewing) { announce('Finish the current action before leaving.'); return false; }
@@ -254,7 +255,7 @@
       record.check.setAttribute('aria-label', `Select ${row.number}, ${row.customer}`); record.check.disabled = busy;
       record.node.classList.toggle('is-selected', selected.has(row.key)); record.action.hidden = selectionMode;
       record.node.classList.toggle('mw-row-selecting', selectionMode);
-      const order = area === 'orders' ? findOrder(row.key) : null;
+      const order = area === 'orders' || area === 'print' ? findOrder(row.key) : null;
       const recognition = area === 'orders' ? window.MobileOrderRecognition?.describe?.(order) : null;
       const age = area === 'orders' ? model.orderAge(row.receivedAt) : null;
       const signature = JSON.stringify([row, area, selectionMode, recognition, age]);
@@ -272,9 +273,10 @@
           record.ageValue.textContent = age.label; record.age.setAttribute('aria-label', age.accessible);
           record.age.classList.toggle('mw-age-unavailable', age.label === 'Unavailable');
         }
+        const incompleteItems = area === 'print' ? order?.canonical?.commerce?.lineItemsComplete === false : row.partial;
         const facts = [
           ...(area === 'supplies' ? [`${row.quantities.garments} garments`] : []),
-          ...(area !== 'orders' && (row.partial || recognition?.partial) ? ['Item quantities unavailable'] : []),
+          ...(area !== 'orders' && incompleteItems ? ['Item quantities unavailable'] : []),
           ...(area === 'orders' && row.stage === 'blanks_cart' && row.materials.blanks.value === 'cart' ? [] : [`Blanks: ${row.materials.blanks.label}`]),
           ...(area === 'orders' ? [] : [`Prints: ${row.materials.prints.label}`]),
           ...(area === 'supplies' && row.accounting ? [`${row.accounting.accountedGarments}/${row.accounting.expectedGarments} received`] : [])
@@ -297,61 +299,155 @@
       record.action.disabled = busy; record.progress.disabled = busy;
       record.open.disabled = busy;
       record.previewButton.disabled = busy;
+    }
+    function renderProgress(row, record) {
+      if (record.progress.hidden) { record.progressEditor?.form.remove(); record.progressEditor = null; return; }
+      const order = findOrder(row.key);
+      const state = window.getPrintProgressSaveState?.(order);
+      const pending = state?.saving || progressDrafts.get(row.key)?.pending;
+      const shownCount = state?.saving ? state.confirmedProgress : row.progress.printed;
+      const draft = progressDrafts.get(row.key);
+      const total = draft?.confirmedTotal ?? row.progress.printable;
+      const label = pending ? 'Saving…' : draft ? 'Review quantity' : 'Update';
+      record.progress.textContent = `${shownCount}/${total} printed · ${label}`;
+      record.progress.setAttribute('aria-label', `${label} for ${row.number}, ${shownCount} of ${total} printed`);
+      record.progress.disabled = busy || Boolean(pending) || editor?.key === row.key;
       renderEditor(row, record);
     }
+
     function renderEditor(row, record) {
-      const old = record.node.querySelector('.mw-progress-editor');
-      if (editor?.key !== row.key) { old?.remove(); return; }
-      if (old) return;
-      const form = el('form', null, 'mw-progress-editor');
-      const label = el('label', 'Printed quantity'), input = document.createElement('input');
-      input.type = 'number'; input.inputMode = 'numeric'; input.min = '0'; input.max = String(row.progress.printable); input.step = '1'; input.value = editor.value;
-      input.id = 'mw-progress-input'; label.htmlFor = input.id;
-      const hint = el('p', `Out of ${row.progress.printable} printable pieces.`, 'mw-editor-hint');
-      const message = el('p', editor.error || '', 'mw-error'); message.id = 'mw-progress-error'; message.setAttribute('role', 'alert'); input.setAttribute('aria-describedby', message.id);
-      const save = button('Save quantity', () => {}, 'mw-primary'), cancel = button('Cancel', () => { editor = null; render(); record.progress.focus({ preventScroll: true }); }); save.type = 'submit';
-      const update = () => { editor.value = input.value; const result = model.progressInput(findOrder(row.key), input.value, row.progress.printable); save.textContent = result.label || 'Save quantity'; };
-      input.addEventListener('input', update); update();
-      form.append(label, input, hint, message, save, cancel); form.noValidate = true;
-      form.addEventListener('submit', event => { event.preventDefault(); void saveProgress(row, record, form); });
-      record.node.append(form); requestAnimationFrame(() => { input.focus({ preventScroll: true }); revealEditorInput(); });
+      const draft = editor?.key === row.key ? editor : null;
+      if (!draft) { record.progressEditor?.form.remove(); record.progressEditor = null; return; }
+      if (record.progressEditor?.draft !== draft) {
+        record.progressEditor?.form.remove();
+        const form = el('form', null, 'mw-progress-editor');
+        const label = el('label', 'Printed quantity'), input = document.createElement('input');
+        input.type = 'number'; input.inputMode = 'numeric'; input.min = '0'; input.step = '1'; input.value = draft.value;
+        input.id = 'mw-progress-input'; label.htmlFor = input.id;
+        const message = el('p', '', 'mw-error'); message.id = 'mw-progress-error'; message.setAttribute('role', 'alert');
+        input.setAttribute('aria-describedby', message.id);
+        const save = button('Save quantity', () => {}, 'mw-primary'); save.type = 'submit';
+        const cancel = button('Cancel', () => {
+          progressDrafts.delete(draft.key); editor = null; render(); record.progress.focus({ preventScroll: true });
+        });
+        form.append(label, input, message, save, cancel); form.noValidate = true;
+        input.addEventListener('input', () => {
+          draft.value = input.value;
+          if (draft.validationError) { draft.error = ''; draft.validationError = false; }
+          const latest = list.getSnapshot().rows.find(item => item.key === draft.key);
+          updateProgressEditor(draft, record.progressEditor, draft.confirmedTotal ?? latest?.progress.printable);
+          search.disabled = busy || dirty();
+          deliverySelect.disabled = busy || dirty();
+        });
+        form.addEventListener('submit', event => { event.preventDefault(); void saveProgress(draft, record); });
+        record.progressEditor = { draft, form, input, message, save, cancel };
+        record.node.append(form);
+        requestAnimationFrame(() => {
+          if (editor !== draft || !input.isConnected) return;
+          input.focus({ preventScroll: true }); revealEditorInput();
+        });
+      }
+      updateProgressEditor(draft, record.progressEditor, draft.confirmedTotal ?? row.progress.printable);
     }
+
+    function updateProgressEditor(draft, { input, message, save, cancel }, total) {
+      input.max = Number.isInteger(total) && total > 0 ? String(total) : '';
+      message.hidden = !draft.error;
+      if (message.textContent !== draft.error) message.textContent = draft.error;
+      const result = model.progressInput(findOrder(draft.key), draft.value, total);
+      const retrying = draft.retry && result.count === draft.attemptedCount;
+      save.textContent = draft.pending ? 'Saving…' : retrying ? 'Retry save' : result.label || 'Save quantity';
+      input.disabled = save.disabled = cancel.disabled = Boolean(draft.pending);
+    }
+
     function startProgress(key) {
       guarded(() => {
         const row = currentRows.find(item => item.key === key), order = findOrder(key);
-        if (!row || !order) return;
-        const eligibility = model.progressInput(order, order.progress || 0, row.progress.printable);
-        if (eligibility.error) return announce(eligibility.error, true);
-        editor = { key, original: order.progress || 0, value: String(order.progress || 0), version: order._version, error: '' };
+        if (!row || !order || window.getPrintProgressSaveState?.(order)?.saving) return;
+        const { printed, printable } = row.progress;
+        editor = progressDrafts.get(key) || {
+          key, baseCount: printed, baseTotal: printable, value: String(printed), error: '',
+        };
+        announce('');
         render();
       });
     }
-    async function saveProgress(row, record, form) {
-      if (busy || !editor) return;
-      const order = findOrder(row.key), latest = list.getSnapshot().rows.find(item => item.key === row.key);
-      const result = model.progressInput(order, editor.value, latest?.progress.printable);
-      const error = result.error || (order._version !== editor.version ? 'This order changed while you were editing. Cancel and review its current quantity.' : '');
-      if (error) { editor.error = error; form.querySelector('[role="alert"]').textContent = error; return; }
-      busy = true; document.body.dataset.mobileProgressSaving = 'true'; announce(`Saving ${row.number}…`); const anchor = captureAnchor();
-      form.querySelectorAll('button, input').forEach(node => { node.disabled = true; });
-      try {
-        const saved = await window.saveProductionProgress(order, result.count, schedule);
-        if (!saved) throw new Error('Quantity could not be saved. Review the current order and try again.');
-        editor = null;
-        announce(`${row.number}: ${order.progress}/${latest.progress.printable} saved${order.productionStage !== row.stage ? ` · ${order.productionStage === 'completed' ? 'Moved to Printed' : 'Returned to To Print'}` : ''}.`);
-      } catch (error) {
-        if (editor) {
-          editor.error = `${error.message} Current saved quantity: ${order.progress}.`;
-          editor.version = order._version;
-          form.querySelector('[role="alert"]').textContent = editor.error;
-        }
-        announce('Quantity was not saved. Your entry is kept for review.', true);
-      } finally {
-        delete document.body.dataset.mobileProgressSaving;
-        busy = false; form.querySelectorAll('button, input').forEach(node => { node.disabled = false; });
-        render(); restoreAnchor(anchor);
-        if (!editor) (records.get(row.key)?.progress || records.get(currentRows[Math.min(anchor.index, currentRows.length - 1)]?.key)?.open || search).focus({ preventScroll: true });
+
+    async function saveProgress(draft, record) {
+      if (busy || draft.pending || editor !== draft) return;
+      const { key } = draft;
+      const order = findOrder(key), row = list.getSnapshot().rows.find(item => item.key === key);
+      const total = draft.confirmedTotal ?? row?.progress.printable;
+      const result = model.progressInput(order, draft.value, total);
+      const shared = window.getPrintProgressSaveState?.(order);
+      const retry = draft.retry && draft.attemptedCount === result.count && shared?.error
+        && shared.desiredProgress === result.count && typeof window.retryPrintProgress === 'function';
+      if (result.error || !row) {
+        draft.error = result.error || 'This order is unavailable. Refresh and review the order.';
+        draft.validationError = true;
+        updateProgressEditor(draft, record.progressEditor, total);
+        return;
       }
+      if (!retry && (row.progress.printed !== draft.baseCount || total !== draft.baseTotal)) {
+        draft.baseCount = row.progress.printed;
+        draft.baseTotal = total;
+        draft.error = `Currently saved: ${draft.baseCount} of ${total}. Compare it with your entry before saving.`;
+        draft.validationError = false;
+        draft.retry = false;
+        updateProgressEditor(draft, record.progressEditor, total);
+        return;
+      }
+
+      draft.pending = true;
+      draft.submitted = true;
+      draft.attemptedCount = result.count;
+      draft.error = '';
+      draft.validationError = false;
+      progressDrafts.set(key, draft);
+      render();
+      let saved = false;
+      try {
+        const options = {
+          mode: 'absolute', baseCount: draft.baseCount, baseTotal: draft.baseTotal, total,
+          replacePending: shared?.error?.requiresReview,
+        };
+        saved = retry ? await window.retryPrintProgress(order, schedule)
+          : await window.saveProductionProgress(order, result.count, schedule, options);
+        if (!saved) throw window.getPrintProgressSaveState?.(order)?.error
+          || new Error('The printed quantity could not be confirmed. Try saving again.');
+      } catch (error) {
+        const settled = window.getPrintProgressSaveState?.(order);
+        draft.error = window.productionProgressErrorMessage?.(error, settled) || error.message;
+        const review = ['PRINT_PROGRESS_CONFLICT', 'VERSION_CONFLICT', 'INVALID_PRINTED_COUNT'].includes(error.code);
+        draft.retry = !review && error.status !== 403 && error.code !== 'PRINT_PROGRESS_READ_ONLY';
+        if (review) {
+          const current = list.getSnapshot().rows.find(item => item.key === key)?.progress;
+          draft.baseCount = error.details?.current?.printedCount ?? settled?.confirmedProgress ?? current?.printed ?? draft.baseCount;
+          draft.confirmedTotal = error.details?.current?.garmentCount ?? settled?.confirmedTotal;
+          draft.baseTotal = draft.confirmedTotal ?? current?.printable ?? settled?.total ?? draft.baseTotal;
+        }
+      } finally {
+        draft.pending = false;
+      }
+      if (saved) {
+        progressDrafts.delete(key);
+        if (editor === draft) {
+          const anchor = captureAnchor();
+          const shown = record.progressEditor?.form;
+          const returnFocus = shown?.contains(document.activeElement) || document.activeElement === document.body;
+          editor = null;
+          render();
+          if (returnFocus) {
+            const target = records.get(key)?.progress || records.get(currentRows[Math.min(anchor.index, currentRows.length - 1)]?.key)?.open || search;
+            target.focus({ preventScroll: true });
+          }
+          const latest = findOrder(key) || order;
+          const stage = board.stageForOrder(latest);
+          announce(`${row.number}: ${latest.progress}/${total} saved${stage !== row.stage ? ` · ${stage === 'completed' ? 'Moved to Printed' : 'Returned to To Print'}` : ''}.`);
+          return;
+        }
+      }
+      render();
     }
     function openActions(keys, opener, compact = true) {
       guarded(() => {
@@ -501,11 +597,11 @@
       renderSubviews(result ? { ...snapshot, counts: result.counts, total: result.matched } : snapshot); renderTools();
       $('.mw-delivery').hidden = area !== 'print';
       deliverySelect.value = more ? 'all' : view().filters.delivery;
-      deliverySelect.disabled = busy || Boolean(editor);
+      deliverySelect.disabled = busy || dirty();
       if (more) {
         $('.mw-selection').hidden = true; $('.mw-empty').hidden = true;
         const host = $('.mw-more');
-        if (!host.children.length) for (const [destination, label] of [['storefronts', 'Storefronts'], ['reports', 'Storefront Reports'], ['prepared', 'Prepared Orders'], ['drafts', 'Draft Orders'], ['inventory', 'Inventory'], ['previous', 'History'], ['storage', 'Studio activity']]) host.append(button(label, () => navigation.navigateMobile('more', { destination })));
+        if (!host.children.length) for (const [destination, label] of [['storefronts', 'Storefronts'], ['browseTemplates', 'Browse Templates'], ['reports', 'Storefront Reports'], ['prepared', 'Prepared Orders'], ['drafts', 'Draft Orders'], ['inventory', 'Inventory'], ['previous', 'History'], ['storage', 'Studio activity']]) host.append(button(label, () => navigation.navigateMobile('more', { destination })));
         publishVisibleRows(); return;
       }
       if (area === 'print' && view().stage === 'print' && window.productionPlanner?.matchesOrder) {
@@ -513,7 +609,7 @@
         result.shown = result.rows.length;
       }
       currentRows = result.rows;
-      search.disabled = busy || Boolean(editor);
+      search.disabled = busy || dirty();
       const refreshing = Boolean(window.OrderManagerLoadUi?.busy);
       $('.mw-refresh').disabled = busy || refreshing || document.body.dataset.boardLoadState === 'loading';
       $('.mw-refresh').setAttribute('aria-busy', String(refreshing));
@@ -534,11 +630,15 @@
       let cursor = rows.firstChild;
       for (const row of currentRows) {
         let record = records.get(row.key); if (!record) { record = makeRow(row); records.set(row.key, record); }
-        renderRow(row, record); if (record.node !== cursor) rows.insertBefore(record.node, cursor); cursor = record.node.nextSibling;
+        renderRow(row, record); renderProgress(row, record); if (record.node !== cursor) rows.insertBefore(record.node, cursor); cursor = record.node.nextSibling;
       }
       if (editor && !keys.has(editor.key)) {
         const record = records.get(editor.key);
-        if (record) { rows.append(record.node); record.node.querySelector('.mw-error').textContent = 'This order left the current view. Cancel and review its current state.'; }
+        if (record) {
+          rows.append(record.node);
+          const latest = snapshot.rows.find(row => row.key === editor.key);
+          if (latest) renderProgress(latest, record);
+        }
       }
       renderSelection();
       const load = document.body.dataset.boardLoadState, empty = $('.mw-empty'); empty.hidden = result.shown > 0 || Boolean(editor);
@@ -576,9 +676,10 @@
     window.visualViewport?.addEventListener('resize', resizeEditor);
     function refresh() { guarded(() => document.getElementById('order-manager-refresh-btn')?.click()); }
     $('.mw-refresh').addEventListener('click', refresh);
+    board.sourceFilter.subscribe(schedule);
     $('.mw-filters').addEventListener('click', openFilters);
     $('.mw-select').addEventListener('click', () => guarded(() => { selectionMode = !selectionMode; selected.clear(); render(); }));
-    search.addEventListener('input', () => { state.update(area, { query: search.value, scrollTop: 0 }); selected.clear(); render(false); scroll.scrollTop = 0; });
+    search.addEventListener('input', () => { editor = null; state.update(area, { query: search.value, scrollTop: 0 }); selected.clear(); render(false); scroll.scrollTop = 0; });
     scroll.addEventListener('scroll', remember, { passive: true });
     document.addEventListener('printmo:mobile-area-changed', syncArea);
     document.addEventListener('printmo:workspace-changed', syncArea);

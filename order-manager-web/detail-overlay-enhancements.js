@@ -406,38 +406,92 @@
     const status = document.getElementById('target-date-status');
     const clear = document.getElementById('target-date-clear');
     const cancel = document.getElementById('target-date-cancel');
+    const week = document.getElementById('target-date-week');
+    const previous = document.getElementById('target-date-prev');
+    const next = document.getElementById('target-date-next');
+    const preview = document.getElementById('target-date-preview');
+    const saved = document.getElementById('target-date-value');
+    const model = window.OrderDetailState;
+    const readOnly = Boolean(order._historyReadOnly) || order._capabilities?.productionWrite === false
+      || typeof window.api?.updateTargetDate !== 'function';
     if (targetDateContext?.order !== order) {
-      targetDateContext = { order, baseline: order.targetDate || null, editing: false, saving: false };
+      targetDateContext = { order, saving: false };
       status.textContent = '';
     }
     const context = targetDateContext;
     const stillActive = () => targetDateContext === context && currentDetailOrder === order
       && document.getElementById('detail-overlay')?.classList.contains('visible');
-    const date = window.OrderDetailState.targetDatePresentation(order);
-    const readOnly = Boolean(order._historyReadOnly) || typeof window.api?.updateTargetDate !== 'function';
-    document.getElementById('target-date-value').textContent = date?.full || 'No target date';
-    edit.textContent = order.targetDate ? 'Edit' : 'Set date';
-    edit.hidden = readOnly || context.editing;
-    form.hidden = readOnly || !context.editing;
-    clear.hidden = !order.targetDate;
-    for (const control of form.elements) control.disabled = context.saving;
+    const today = model.shopToday();
+    const current = order.targetDate || null;
+    form.hidden = readOnly;
+    saved.hidden = !readOnly;
+    if (readOnly) {
+      saved.textContent = model.targetDatePresentation(order)?.full || 'No target date';
+      targetDateContext = null;
+      return;
+    }
 
-    edit.onclick = () => {
-      context.baseline = order.targetDate || null;
-      context.editing = true;
-      input.value = order.targetDate || '';
+    // Hydration can update this same order. Preserve an unsaved choice and
+    // its original conflict baseline, and keep week browsing separate.
+    if (!context.editing && (context.baseline !== current || !context.anchor)) {
+      context.baseline = current;
+      input.value = current || '';
+      context.anchor = current || today;
+    }
+    for (const control of form.elements) control.disabled = context.saving;
+    const refresh = () => {
+      const draft = model.targetDatePresentation({ ...order, targetDate: input.value });
+      preview.textContent = draft?.label || 'No date set';
+      preview.title = draft?.accessible || '';
+      clear.hidden = !current;
+      cancel.hidden = !context.editing;
+      edit.hidden = Boolean(context.direct);
+      input.hidden = !context.direct;
+      document.getElementById('target-date-save').disabled = context.saving || !draft || input.value === current;
+      drawTargetWeek(context.anchor, input.value, today, context.saving);
+    };
+    const browse = offset => {
+      const dates = model.targetDateWeek(context.anchor, offset);
+      if (!dates.some(Boolean)) return;
+      context.anchor = dates.find(Boolean);
+      context.direct = false;
+      refresh();
+    };
+    previous.onclick = () => browse(-1);
+    next.onclick = () => browse(1);
+    const choose = () => {
+      context.editing = context.direct || input.value !== (current || '');
+      if (input.value && input.validity.valid) context.anchor = input.value;
       status.textContent = '';
-      renderTargetDate(order);
+      refresh();
+    };
+    week.onclick = event => {
+      const button = event.target.closest('button[data-date]');
+      if (!button || button.disabled) return;
+      context.direct = false;
+      input.value = button.dataset.date;
+      choose();
+    };
+    edit.onclick = event => {
+      context.direct = context.editing = true;
+      refresh();
       input.focus();
+      // Embedded browsers can disallow showPicker. The field stays usable.
+      if (event.isTrusted) {
+        try { input.showPicker?.(); } catch { /* Native input fallback. */ }
+      }
     };
+    input.oninput = input.onchange = choose;
     cancel.onclick = () => {
-      context.editing = false;
+      context.direct = context.editing = false;
+      context.anchor = null;
       status.textContent = '';
       renderTargetDate(order);
-      edit.focus();
+      edit.focus({ preventScroll: true });
     };
+    refresh();
     const save = async value => {
-      if (context.saving || readOnly || targetDateContext !== context) return;
+      if (context.saving || readOnly || !stillActive() || value === (order.targetDate || null)) return;
       context.saving = true;
       status.textContent = 'Saving target date…';
       renderTargetDate(order);
@@ -454,7 +508,8 @@
             });
           });
         }
-        context.editing = false;
+        context.direct = context.editing = false;
+        context.anchor = null;
         if (stillActive()) {
           status.textContent = result.syncPending
             ? 'Target date saved. The board is syncing.'
@@ -472,14 +527,15 @@
         if (stillActive()) {
           context.baseline = order.targetDate || null;
           status.textContent = error.code === 'TARGET_DATE_CONFLICT' || error.code === 'VERSION_CONFLICT'
-            ? 'The target date changed on another device. The saved date is shown above. Review your choice, then Save again to replace it.'
+            ? `Another device changed the date to ${model.targetDatePresentation(order)?.full || 'no date'}. Review your choice before saving again.`
             : error.message || 'Target date could not be saved. Try again.';
         }
       } finally {
         context.saving = false;
         if (stillActive()) {
           renderTargetDate(order);
-          (context.editing ? input : edit).focus();
+          const focus = context.direct ? input : week.querySelector('[aria-pressed="true"]') || edit;
+          focus.focus({ preventScroll: true });
         }
       }
     };
@@ -488,6 +544,38 @@
       if (form.reportValidity()) void save(input.value);
     };
     clear.onclick = () => void save(null);
+  }
+
+  function drawTargetWeek(anchor, selected, today, saving) {
+    const dates = window.OrderDetailState.targetDateWeek(anchor);
+    const first = dates.find(Boolean);
+    const last = dates.filter(Boolean).at(-1);
+    const month = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'UTC', month: first.slice(0, 7) === last.slice(0, 7) ? 'long' : 'short', year: 'numeric'
+    }).formatRange(new Date(first), new Date(last));
+    const dayLabel = new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeZone: 'UTC' });
+    document.getElementById('target-date-month').textContent = month;
+    document.getElementById('target-date-edit').setAttribute('aria-label', month + ', pick any date');
+    document.getElementById('target-date-prev').disabled = saving || first === '0001-01-01';
+    document.getElementById('target-date-next').disabled = saving || last === '9999-12-31';
+    const week = document.getElementById('target-date-week');
+    if (!week.childElementCount) {
+      for (const day of ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.append(day, document.createElement('strong'));
+        week.append(button);
+      }
+    }
+    dates.forEach((iso, i) => {
+      const button = week.children[i];
+      button.disabled = saving || !iso;
+      button.dataset.date = iso || '';
+      button.lastElementChild.textContent = iso ? Number(iso.slice(-2)) : '';
+      button.setAttribute('aria-pressed', String(iso === selected));
+      button.setAttribute('aria-current', iso === today ? 'date' : 'false');
+      button.setAttribute('aria-label', iso ? dayLabel.format(new Date(iso)) : 'Unavailable');
+    });
   }
 
   function normalizedStatusClass(value) {
@@ -1379,6 +1467,440 @@
     };
   }
 
+  function shipmentNode(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function shipmentIcon(name) {
+    const paths = {
+      delivered: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M7 12l3.5 3.5L17 9',
+      truck: 'M2 17V5h12v12H7m7 0h2m-2-9h4l4 5v4h-2m-6-4h8M7 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0m13 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+      box: 'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
+      warehouse: 'M2 21V8l10-5 10 5v13H2Zm4 0v-9h12v9M6 15h12M6 18h12',
+      pin: 'M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0ZM15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+      calendar: 'M3 5h18v16H3zM8 3v4m8-4v4M3 10h18M7 14h2m3 0h2m-7 3h2',
+    };
+    const node = shipmentNode('span', `shipment-icon shipment-${name}`);
+    node.setAttribute('aria-hidden', 'true');
+    node.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
+    return node;
+  }
+
+  // Supplier calendar dates, including midnight UTC, describe a shipping day.
+  function shipmentDay(value) {
+    const day = String(value || '').slice(0, 10);
+    if (!/^\d{4}-\d\d-\d\d$/.test(day)) return '';
+    const date = new Date(`${day}T12:00:00`);
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  }
+
+  function shipmentProgress(state, checkedIn) {
+    const position = { processing: 0, in_transit: 1, out_for_delivery: 1, delivered: checkedIn ? 3 : 2 }[state];
+    if (!Number.isInteger(position)) return null;
+    const list = shipmentNode('ol', 'shipment-steps');
+    list.setAttribute('aria-label', 'Shipment progress');
+    ['Ordered', 'In transit', 'Delivered', 'Checked in'].forEach((text, index) => {
+      const step = shipmentNode('li', index < position ? 'done' : '', text);
+      if (index === position) step.setAttribute('aria-current', 'step');
+      list.append(step);
+    });
+    return list;
+  }
+
+  function shipmentFacts(box, invoice, delivered) {
+    const facts = shipmentNode('dl', 'shipment-facts');
+    function add(icon, label, text) {
+      if (!text) return;
+      const field = shipmentNode('div', '');
+      const term = shipmentNode('dt', '', label);
+      term.prepend(shipmentIcon(icon));
+      field.append(term, shipmentNode('dd', '', text));
+      facts.append(field);
+    }
+    add('warehouse', 'Shipping warehouse', box?.warehouse || invoice?.warehouse || box?.origin);
+    const scan = [box?.checkpointLocation || box?.checkpoint, shipmentDay(box?.checkpointAt)].filter(Boolean).join(' · ');
+    add('pin', `Latest ${box?.carrier || 'carrier'} scan`, scan);
+    add('calendar', delivered ? 'Delivered' : 'Estimated delivery', shipmentDay(delivered ? box?.deliveredAt : box?.expectedDeliveryDate || invoice?.expectedDeliveryDate));
+    return facts;
+  }
+
+  function shipmentRows(item) {
+    const boxes = item.boxes || [], invoices = item.invoices || [];
+    const rows = shipmentNode('div', 'shipment-rows');
+    function add(row, invoice) {
+      const line = shipmentNode('div', 'shipment-row');
+      const info = shipmentNode('div', 'shipment-info');
+      const origin = row.warehouse ? `Warehouse ${row.warehouse}` : row.origin;
+      const title = [origin, row.invoiceNumber && `Invoice #${row.invoiceNumber}`, row.boxNumber && `Box ${row.boxNumber}`];
+      info.append(shipmentNode('strong', '', title.filter(Boolean).join(' · ') || 'Shipment'));
+      const tracking = [row.carrier, row.trackingNumber].filter(Boolean).join(' ');
+      if (tracking) info.append(shipmentNode('span', '', tracking));
+      const canceled = invoice?.state === 'canceled';
+      const status = canceled ? 'S&S canceled' : row.deliveredAt ? 'Delivered'
+        : row.checkpoint || (invoice && window.blanksBatchFoundation.supplierStatusLabel(invoice)) || 'Awaiting tracking';
+      const eta = !canceled && !['delivered', 'pickup_ready', 'picked_up'].includes(invoice?.state) && shipmentDay(row.expectedDeliveryDate);
+      const date = row.deliveredAt ? shipmentDay(row.deliveredAt) : eta && `Est. ${eta}`;
+      const label = [status, !canceled && row.checkpointLocation, !canceled && date].filter(Boolean).join(' · ');
+      line.append(info, shipmentNode('span', 'shipment-box-state', label));
+      rows.append(line);
+    }
+    // Only use a matching invoice for a box. Missing or ambiguous invoice
+    // associations must not hide another warehouse's untracked shipment.
+    function sameInvoice(box, invoice) {
+      return box.invoiceNumber && invoice.invoiceNumber
+        ? box.invoiceNumber === invoice.invoiceNumber
+        : Boolean(box.trackingNumber && box.trackingNumber === invoice.trackingNumber);
+    }
+    const represented = new Set();
+    for (const box of boxes) {
+      const matches = invoices.filter(invoice => sameInvoice(box, invoice));
+      const invoice = matches.length === 1 ? matches[0] : null;
+      if (invoice) represented.add(invoice);
+      add(box, invoice?.totalBoxes > 1 && invoice.state !== 'canceled' ? null : invoice);
+    }
+    for (const invoice of invoices) {
+      if (!represented.has(invoice)) add(invoice, invoice);
+    }
+    if (!rows.childElementCount && item.trackingNumber) add(item, item);
+    return rows;
+  }
+
+  function shipmentButton(text, action) {
+    const button = shipmentNode('button', 'overview-text-action', text);
+    button.type = 'button';
+    button.onclick = action;
+    return button;
+  }
+
+  function shipmentSize(value) {
+    const label = String(value || '').trim();
+    return ({ 'extra small': 'XS', 'x-small': 'XS', small: 'S', medium: 'M', large: 'L',
+      'x-large': 'XL', 'extra large': 'XL', '2x-large': '2XL', 'xx-large': '2XL' })[label.toLowerCase()] || label;
+  }
+
+  function shipmentGarments(garments, order) {
+    const rows = shipmentNode('div', 'shipment-garments');
+    const groups = new Map();
+    for (const garment of garments) {
+      const line = garment.lineItemId && order.items?.find(item => item.id === garment.lineItemId);
+      const source = line?.variantTitle || line?.customAttributes?.length ? line : garment;
+      const title = String(garment.title || line?.title || garment.sku || 'Garment').trim();
+      const parts = title.split(/\s+[-–]\s+/);
+      const styled = parts.length >= 3 && /\d/.test(parts.at(-1));
+      const name = styled ? parts.slice(1, -1).join(' – ') : title;
+      const style = styled ? `${parts[0]} ${parts.at(-1)}` : garment.style;
+      const color = garment.color || mockupItemColor(source);
+      const key = JSON.stringify([title, style, color]);
+      if (!groups.has(key)) groups.set(key, { name, style, color, sizes: new Map(), qty: 0, ids: new Set() });
+      const group = groups.get(key);
+      const size = shipmentSize(garment.size || mockupItemSize(source));
+      group.sizes.set(size, (group.sizes.get(size) || 0) + garment.qty);
+      group.qty += garment.qty;
+      if (line) group.ids.add(String(line.id));
+    }
+    const sizeOrder = ['XXS', 'XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL', '5XL', '6XL'];
+    for (const group of groups.values()) {
+      const row = shipmentNode('div', 'shipment-garment');
+      const photo = shipmentNode('span', 'shipment-photo');
+      photo.dataset.lines = JSON.stringify([...group.ids]);
+      const info = shipmentNode('div', 'shipment-info');
+      info.append(shipmentNode('strong', '', group.name));
+      const variant = [group.style, group.color].filter(Boolean).join(' · ');
+      if (variant) info.append(shipmentNode('span', '', variant));
+      const sizes = shipmentNode('div', 'shipment-sizes');
+      const entries = [...group.sizes].sort(([left], [right]) => {
+        const a = sizeOrder.indexOf(left), b = sizeOrder.indexOf(right);
+        return a < 0 || b < 0 ? left.localeCompare(right, undefined, { numeric: true }) : a - b;
+      });
+      for (const [size, qty] of entries) sizes.append(shipmentNode('span', 'shipment-size', `${size} × ${qty}`));
+      row.append(photo, info, sizes, shipmentNode('strong', 'shipment-pieces', `${group.qty} ${group.qty === 1 ? 'piece' : 'pieces'}`));
+      rows.append(row);
+    }
+    return rows;
+  }
+
+  // Reuse the viewer's authenticated image. Never borrow a different garment,
+  // an unassigned manual upload, or an order-level preview for a shipment.
+  function syncShipmentPhotos() {
+    const photos = document.querySelectorAll('#overview-shipments .shipment-photo');
+    if (!photos.length) return;
+    const byLine = new Map();
+    for (const thumb of mockupThumbs()) {
+      if (thumb.dataset.mockupScope !== 'linked-artwork') continue;
+      const image = thumb.querySelector('img[src]');
+      if (!image?.getAttribute('src')) continue;
+      for (const id of (thumb.dataset.lineItemIds || '').split('|').filter(Boolean)) {
+        if (!byLine.has(id) || thumb.dataset.artworkPlacement === 'front') byLine.set(id, image.src);
+      }
+    }
+    for (const photo of photos) {
+      const src = JSON.parse(photo.dataset.lines).map(id => byLine.get(id)).find(Boolean);
+      if (!src) { photo.replaceChildren(); continue; }
+      if (photo.firstElementChild?.src === src) continue;
+      const img = new Image();
+      img.alt = '';
+      img.onerror = () => img.remove();
+      img.src = src;
+      photo.replaceChildren(img);
+    }
+  }
+
+  function parcelState(box) {
+    return box.state || (box.deliveredAt ? 'delivered' : 'unknown');
+  }
+
+  function shipmentParcel(box, order, batch, expanded) {
+    const parcel = shipmentNode('section', 'shipment-parcel');
+    const state = parcelState(box);
+    parcel.dataset.state = state;
+    const delivered = state === 'delivered';
+    const day = shipmentDay(delivered ? box.deliveredAt : box.expectedDeliveryDate);
+    const label = state === 'unassigned' ? 'Box unconfirmed' : window.blanksBatchFoundation.supplierStatusLabel({ state }) || 'Status unknown';
+    const eta = day && ['processing', 'in_transit', 'out_for_delivery'].includes(state);
+    const headline = delivered && day ? `Delivered ${day}` : eta ? `Estimated delivery ${day}` : label;
+    const head = shipmentNode('div', 'shipment-parcel-head');
+    const info = shipmentNode('div', 'shipment-info');
+    const title = shipmentNode('div', 'shipment-title');
+    title.append(shipmentNode('strong', '', headline));
+    if (headline !== label) {
+      const badge = shipmentNode('span', 'shipment-state', label);
+      badge.dataset.state = state;
+      title.append(badge);
+    }
+    const where = box.checkpointLocation;
+    const scan = !delivered && box.checkpoint === 'Departed facility' && where ? `Departed ${where}` : where || box.checkpoint;
+    const quantity = `${box.qty} ${box.qty === 1 ? 'garment' : 'garments'}`;
+    info.append(title, shipmentNode('span', '', [quantity, scan].filter(Boolean).join(' · ')));
+    head.append(shipmentIcon(delivered ? 'delivered' : state === 'unassigned' ? 'box' : 'truck'), info);
+    parcel.append(head);
+    const origin = [box.warehouse && `Warehouse ${box.warehouse}`, box.boxNumber && `Box ${box.boxNumber}`].filter(Boolean);
+    const reference = shipmentNode('div', 'shipment-reference');
+    if (origin.length) reference.append(shipmentNode('strong', '', origin.join(' · ')));
+    if (box.trackingNumber || box.invoiceNumber) {
+      const details = shipmentNode('div', 'shipment-scan');
+      const tracking = box.trackingNumber && [box.carrier, box.trackingNumber].filter(Boolean).join(' ');
+      const invoice = box.invoiceNumber && `Invoice #${box.invoiceNumber}`;
+      const last = [box.checkpoint, box.checkpointLocation, shipmentDay(box.checkpointAt)].filter(Boolean).join(' · ');
+      details.append(shipmentNode('span', '', [invoice, tracking].filter(Boolean).join(' · ')));
+      if (last) details.append(shipmentNode('span', '', last));
+      const text = tracking ? `${box.carrier || 'Tracking'} …${box.trackingNumber.slice(-4)}` : 'Invoice details';
+      const toggle = shipmentButton(text, () => {
+        details.hidden = !details.hidden;
+        toggle.setAttribute('aria-expanded', String(!details.hidden));
+      });
+      toggle.setAttribute('aria-label', [text, ...origin, invoice].filter(Boolean).join(', '));
+      toggle.dataset.key = JSON.stringify([order._gid, batch.id, box.invoiceNumber, box.trackingNumber, box.boxNumber]);
+      details.hidden = !expanded.has(toggle.dataset.key);
+      toggle.setAttribute('aria-expanded', String(!details.hidden));
+      reference.append(toggle);
+      parcel.append(details);
+    }
+    if (reference.childElementCount) head.append(reference);
+    parcel.append(shipmentGarments(box.garments, order));
+    return parcel;
+  }
+
+  function renderParcelBreakdown(card, header, batch, order, expanded) {
+    const { boxes, unassigned, total } = batch.garmentShipments;
+    const sorted = [...boxes].sort((a, b) => Number(parcelState(a) === 'delivered') - Number(parcelState(b) === 'delivered'));
+    const delivered = sorted.filter(box => parcelState(box) === 'delivered');
+    const moving = sorted.filter(box => ['in_transit', 'out_for_delivery'].includes(parcelState(box)));
+    const quantity = list => list.reduce((sum, garment) => sum + garment.qty, 0);
+    const pending = quantity(unassigned);
+    const summary = shipmentNode('div', 'shipment-breakdown');
+    const pieces = [];
+    const deliveredQty = quantity(delivered);
+    if (sorted.length > 1) summary.append(shipmentNode('strong', '', `${delivered.length} of ${sorted.length} boxes delivered`));
+    if (delivered.length) pieces.push(`${deliveredQty} ${deliveredQty === 1 ? 'garment' : 'garments'} delivered`);
+    if (moving.length) pieces.push(`${quantity(moving)} in transit`);
+    if (pending) pieces.push(`${pending} unconfirmed`);
+    if (pieces.length) summary.append(shipmentNode('span', '', pieces.join(' · ')));
+    if (header) {
+      header.querySelector('h3').append(shipmentNode('span', 'shipment-total', total));
+      header.append(summary);
+    } else card.append(summary);
+    const meter = shipmentNode('div', 'shipment-meter');
+    meter.setAttribute('aria-hidden', 'true');
+    const add = state => {
+      const segment = shipmentNode('span', '');
+      segment.dataset.state = state;
+      meter.append(segment);
+    };
+    for (const box of [...sorted].reverse()) add(parcelState(box));
+    if (pending) add('unassigned');
+    card.append(meter);
+    for (const box of sorted) card.append(shipmentParcel(box, order, batch, expanded));
+    if (pending) card.append(shipmentParcel({ state: 'unassigned', qty: pending, garments: unassigned }, order, batch, expanded));
+    return delivered.length > 0;
+  }
+
+  function renderIncomingGarments(order) {
+    const section = document.getElementById('overview-shipments');
+    const foundation = window.blanksBatchFoundation;
+    if (!section) return;
+    const active = Boolean(order?._candidate && document.body.dataset.orderSource === 'shopify');
+    document.getElementById('detail-overlay')?.classList.toggle('has-shipment-overview', active);
+    if (!active) {
+      section.hidden = true;
+      section.replaceChildren();
+      return;
+    }
+    const batches = foundation?.supplierShipmentsForOrder?.(order) || [];
+    const material = window.OrderBoardModel.materialForOrder(order, 'blanks');
+    const canOpen = Boolean(!order._historyReadOnly && order._capabilities?.supplierBatch !== false && foundation?.openShipmentBatch);
+    const openBatch = (id, label) => shipmentButton(label, () => foundation.openShipmentBatch(id, order));
+    const contents = document.createDocumentFragment();
+    const header = shipmentNode('header', 'shipment-heading');
+    header.append(shipmentNode('h3', '', 'Incoming garments'));
+    contents.append(header);
+    const expanded = new Set([...section.querySelectorAll('[aria-expanded="true"]')].map(button => button.dataset.key));
+    const purchases = new Set([...section.querySelectorAll('.shipment-whole[open] summary')].map(summary => summary.dataset.key));
+    const focused = section.contains(document.activeElement) && document.activeElement.dataset.key;
+    section.hidden = !batches.length && material.value === 'none';
+    if (!batches.length) {
+      const card = shipmentNode('div', 'shipment-card shipment-row');
+      const info = shipmentNode('div', 'shipment-info');
+      info.append(shipmentNode('strong', '', material.ready ? 'Garments in hand' : material.label));
+      if (!material.ready) info.append(shipmentNode('span', '', material.ordered
+        ? 'No S&S order linked.' : 'Tracking will appear here once an S&S order is linked.'));
+      card.append(shipmentIcon('box'), info);
+      if (canOpen && material.ordered && !material.ready && ['received', 'to_order', 'blanks_ordered'].includes(window.OrderBoardModel.stageForOrder(order))) {
+        card.append(openBatch('', 'Link S&S order'));
+      }
+      contents.append(card);
+    }
+
+    for (const batch of batches) {
+      const card = shipmentNode('article', 'shipment-card');
+      const status = batch.supplierStatus;
+      const receipt = batch.receivedForOrder;
+      const shared = (batch.orderIds?.length || batch.orderNames?.length || 0) > 1;
+      const complete = receipt?.total > 0 && receipt.received === receipt.total;
+      const checked = status?.observedAt;
+      const stale = checked && Date.now() - Date.parse(checked) > 30 * 60 * 1000;
+      const reference = batch.supplierOrderNumber;
+      const time = checked && shipmentNode('span', 'shipment-checked', `Last checked ${formatDetailDate(checked)}`);
+      const normalizedReference = window.ReceivingReviewModel.trackableReference(reference);
+      const valid = Boolean(normalizedReference);
+      const numbers = valid ? normalizedReference.split(',') : [''];
+      const scoped = valid && batch.garmentShipments?.total > 0;
+      const purchase = scoped ? shipmentNode('details', 'shipment-whole') : card;
+      let receivedDelivery = ['delivered', 'partially_delivered', 'picked_up'].includes(status?.state);
+      if (scoped) {
+        card.classList.add('shipment-scoped');
+        receivedDelivery = renderParcelBreakdown(card, batches.length === 1 ? header : null, batch, order, expanded);
+        const summary = shipmentNode('summary', 'shipment-purchase-summary');
+        summary.dataset.key = JSON.stringify([order._gid, batch.id, reference]);
+        purchase.open = purchases.has(summary.dataset.key);
+        const items = status?.items?.filter(Boolean) || [];
+        const warehouses = new Set(items.flatMap(item => [...(item.boxes || []), ...(item.invoices || [])].map(row => row.warehouse)).filter(Boolean));
+        const count = items.reduce((sum, item) => sum + Number(item.totalBoxes || item.boxes?.length || 0), 0);
+        const meta = [warehouses.size && `${warehouses.size} ${warehouses.size === 1 ? 'warehouse' : 'warehouses'}`, count && `${count} ${count === 1 ? 'box' : 'boxes'}`];
+        summary.append(shipmentNode('strong', '', `${shared ? 'Shared ' : ''}S&S ${numbers.length === 1 ? 'order' : 'orders'} #${numbers.join(', #')}`),
+          shipmentNode('span', '', meta.filter(Boolean).join(' · ')));
+        purchase.append(summary);
+      } else if (time) (batches.length === 1 ? header : card).append(time);
+      for (const number of numbers) {
+        const item = status?.items?.find(entry => String(entry?.orderNumber) === number);
+        const boxes = item?.boxes || [], invoices = item?.invoices || [];
+        const total = Number(item?.totalBoxes || 0);
+        const split = invoices.length > 1 || boxes.length > 1 || total > 1;
+        const state = item?.state || (status?.state === 'unavailable' ? 'unavailable' : 'pending');
+        const part = shipmentNode('section', 'shipment-purchase');
+        const row = shipmentNode('div', 'shipment-row');
+        const info = shipmentNode('div', 'shipment-info');
+        const title = shipmentNode('div', 'shipment-title');
+        title.append(shipmentNode('strong', '', number ? `S&S order #${number}` : reference ? 'Check the S&S order number' : 'S&S order not linked'));
+        const label = state === 'partially_delivered' && total > 1 && item.deliveredBoxes > 0
+          ? `${item.deliveredBoxes} of ${total} boxes delivered` : foundation.supplierStatusLabel({ state });
+        if (number) {
+          const badge = shipmentNode('span', 'shipment-state', label || 'Status unavailable');
+          badge.dataset.state = state;
+          title.append(badge);
+        }
+        info.append(title);
+        const box = !split && boxes[0], invoice = !split && invoices[0];
+        const tracking = box?.trackingNumber || invoice?.trackingNumber || (!split && item?.trackingNumber);
+        const pieces = [shared && 'Shared purchase', total > 0 && `${total} ${total === 1 ? 'box' : 'boxes'}`,
+          box?.carrier || invoice?.carrier, tracking && `Tracking ending in ${tracking.slice(-4)}`];
+        if (pieces.some(Boolean)) info.append(shipmentNode('span', '', pieces.filter(Boolean).join(' · ')));
+        row.append(shipmentIcon('truck'), info);
+        part.append(row);
+        if (item && !split && !scoped) {
+          const steps = shipmentProgress(state, numbers.length === 1 && complete);
+          if (steps) part.append(steps);
+          const facts = shipmentFacts(box, invoice, state === 'delivered');
+          if (facts.childElementCount && !['canceled', 'picked_up', 'pickup_ready', 'not_found'].includes(state)) part.append(facts);
+        }
+        if (item) {
+          const details = shipmentRows(item);
+          if (details.childElementCount) {
+            if (!split && !scoped) {
+              const toggle = shipmentButton('Tracking details', () => {
+                details.hidden = !details.hidden;
+                toggle.setAttribute('aria-expanded', String(!details.hidden));
+              });
+              toggle.dataset.key = JSON.stringify([order._gid, batch.id, number]);
+              details.hidden = !expanded.has(toggle.dataset.key);
+              toggle.setAttribute('aria-expanded', String(!details.hidden));
+              row.append(toggle);
+            }
+            part.append(details);
+          }
+        }
+        purchase.append(part);
+      }
+      const footer = shipmentNode('footer', 'shipment-row shipment-footer');
+      if (receipt?.total > 0) {
+        const count = shipmentNode('span', 'shipment-count');
+        count.append(shipmentIcon('box'), shipmentNode('strong', '', `${receipt.received} of ${receipt.total}`),
+          ` ${receipt.total === 1 ? 'garment' : 'garments'} checked in${shared && !scoped ? ' for this order' : ''}`);
+        footer.append(count);
+      }
+      if (scoped && time) footer.append(time);
+      const message = shipmentNode('span', 'shipment-message', status?.refreshFailed ? 'Update failed. Check again.' : stale ? 'Last update may be out of date.' : '');
+      message.setAttribute('role', 'status');
+      footer.append(message);
+      if (valid && foundation?.checkSupplierBatch && !order._historyReadOnly) {
+        const check = shipmentButton('Check S&S', async () => {
+          check.disabled = true;
+          message.textContent = 'Checking S&S…';
+          try {
+            await foundation.checkSupplierBatch(batch.id);
+            message.textContent = '';
+          } catch {
+            message.textContent = 'Update failed. Check again.';
+          } finally {
+            check.disabled = false;
+          }
+        });
+        check.dataset.key = `refresh-${batch.id}`;
+        footer.append(check);
+      }
+      if (canOpen) {
+        const receive = !complete && batch.missingGarments !== 0 && receivedDelivery;
+        const action = openBatch(batch.id, !reference ? 'Link S&S order' : !valid ? 'Review number' : receive ? 'Review & check in' : 'View batch');
+        if (receive) action.classList.add('shipment-receive');
+        footer.append(action);
+      }
+      if (footer.childElementCount > 1 || message.textContent) card.append(footer);
+      if (scoped) card.append(purchase);
+      contents.append(card);
+    }
+    section.replaceChildren(contents);
+    syncShipmentPhotos();
+    if (focused) [...section.querySelectorAll('[data-key]')].find(button => button.dataset.key === focused)?.focus({ preventScroll: true });
+  }
+
+  document.addEventListener('printmo:supplier-status-changed', () => {
+    if (currentDetailOrder && document.getElementById('detail-overlay')?.classList.contains('visible')) {
+      renderIncomingGarments(currentDetailOrder);
+    }
+  });
+
   function renderOverview(order, result = null) {
     if (!order || !document.getElementById('tab-overview')) return;
     renderTargetDate(order);
@@ -1395,6 +1917,8 @@
         || 'UNFULFILLED'
     ).toUpperCase();
     const reasons = overviewAttentionReasons(order, result || order.canonicalDetail);
+    document.querySelector('#detail-overlay .overview-detail-grid')?.classList.toggle('has-alerts', reasons.length > 0);
+    renderIncomingGarments(order);
     const recommendation = overviewRecommendation({
       apparel: printableTotal,
       progress,
@@ -2170,6 +2694,8 @@
       const section = document.getElementById(isDate ? 'target-date-section' : 'detail-notes-wrapper');
       if (!control || control.disabled || control.hidden || !section || section.hidden) return false;
       activateDetailTab(section.closest('.detail-tab-panel')?.id || 'tab-overview');
+      const workflow = section.closest('#mobile-detail-workflow');
+      if (workflow) workflow.open = true;
       section.scrollIntoView({ block: 'nearest', behavior: 'auto' });
       control.click();
       if (isDate) document.getElementById('target-date-input')?.focus();
@@ -2778,6 +3304,7 @@
 
     if (!mockupObserver) {
       mockupObserver = new MutationObserver(() => {
+        syncShipmentPhotos();
         wireMockupBrowser();
         syncSelectedMockup();
       });

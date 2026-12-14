@@ -106,11 +106,64 @@
     const note=coverageNotice(data.coverage?.frontendFrom,'Placement'); if(note)section.append(note);
     return section;
   }
+  const templateMetrics = [
+    ['Browse opens', 'browse_open'], ['Templates applied', 'apply_success'], ['Templates personalized', 'personalized'],
+  ];
+  const templateDetails = [
+    ['Collections opened', 'collection_select'], ['Shortcuts selected', 'shortcut_select'],
+    ['Searches with results', 'search_results'], ['Searches with no results', 'search_no_results'],
+    ['Previews played', 'preview_play'], ['Sides selected', 'side_select'], ['Use clicks', 'use_click'],
+    ['Applications failed', 'apply_failure'], ['Personalization options selected', 'personalize_option'],
+  ];
+  const personalizationControlLabels = {
+    wording: 'Wording', name: 'Name', year: 'Year', location: 'Location', photo: 'Photo', graphic: 'Graphic', design_color: 'Design color',
+  };
+  const templateControlGroups = [
+    ['Collections', 'collection_select', {
+      all: 'All collections', reunions: 'Reunions', birthdays: 'Birthdays', school: 'School', sports: 'Sports', work: 'Work',
+      fundraisers: 'Fundraisers', church: 'Church', trips: 'Trips', christmas: 'Christmas', 'new-years': 'New Year’s',
+    }],
+    ['Shortcuts', 'shortcut_select', personalizationControlLabels],
+    ['Sides', 'side_select', { front: 'Front', back: 'Back' }],
+    ['Personalization options', 'personalize_option', personalizationControlLabels],
+  ];
+  function templateCoverage(report) {
+    if (!report || report.status === 'unavailable') return 'Template activity could not load. Refresh to try again.';
+    if (report.status === 'not-tracked') return 'Template tracking was inactive during these dates.';
+    if (report.coverage === 'partial') return 'Counts start ' + new Date(report.from).toLocaleString() + '.';
+    return '';
+  }
+  function templates(report) {
+    const section = node('section', 'usage-templates');
+    section.append(node('h3', '', 'Templates'), metrics(templateMetrics.map(([label, key]) => [label, report?.operations?.[key]])));
+    const coverage = templateCoverage(report);
+    if (coverage) section.append(node('p', 'usage-muted', coverage));
+    if (report?.status !== 'ready') return section;
+    section.append(node('h4', '', 'Top templates'));
+    if (report.topTemplates.length) {
+      const top = table(['Template', 'Use clicks', 'Applied', 'Personalized'],
+        report.topTemplates.map(item => [item.name, amount(item.useClicks), amount(item.applied), amount(item.personalized)]));
+      top.classList.add('usage-template-ranking');
+      section.append(top);
+    } else section.append(node('p', 'usage-muted', 'No activity for ranked templates during these dates.'));
+    const details = node('details', 'usage-template-details');
+    details.append(node('summary', '', 'Template interactions'),
+      table(['Interaction', 'Events'], templateDetails.map(([label, key]) => [label, amount(report.operations[key])])));
+    for (const [title, operation, labels] of templateControlGroups) {
+      const counts = report.controls?.[operation];
+      if (!counts) continue;
+      const rows = Object.entries(labels).filter(([control]) => counts[control] > 0)
+        .map(([control, label]) => [label, amount(counts[control])]);
+      if (rows.length) details.append(node('h4', '', title), table(['Selection', 'Events'], rows));
+    }
+    section.append(details);
+    return section;
+  }
   function overview(data) {
     const grid=node('div','usage-overview-grid'),left=node('div'),right=node('aside','usage-side');
     left.append(metrics([['Studio opens',data.totals.opens],['Uploads accepted',data.totals.localUploads],['AI images generated',data.totals.aiGenerations]]),node('p','usage-event-note','Estimated events · reloads and repeat uploads included'),chart('Studio opens',data.opensBuckets,state.range));
     const actions=node('section','usage-actions');actions.append(node('h3','','Design actions'),metrics([['Text additions',data.actions?.textAdditions],['Artwork placements',data.actions?.artworkPlacements],['Garment changes',data.actions?.garmentChanges]]));
-    const sources=node('details','usage-placement-details');sources.append(node('summary','','Placement sources'),placements(data));left.append(actions,sources);
+    const sources=node('details','usage-placement-details');sources.append(node('summary','','Placement sources'),placements(data));left.append(actions,sources,templates(data.templates));
     right.append(savedWork(data));
     if(data.outcomeReport?.status==='ready'){const accounts=node('section','usage-account-summary');accounts.append(node('h3','','Accounts after a save prompt'),table(['Account activity','Accounts'],[['New accounts',amount(data.outcomeReport.accounts.newAccounts)],['Existing accounts',amount(data.outcomeReport.accounts.existingAccounts)]]));right.append(accounts);}
     const problems=problemsSummary(data);problems.classList.add('usage-overview-problems');grid.append(left,right,problems);host.append(grid,button('Open creations for these dates',()=>setMode('creations'),'usage-link usage-open-creations'));
@@ -170,7 +223,15 @@
     const before = data.comparison, grid = node('div', 'usage-report-grid'), main = node('section'), side = node('aside', 'usage-side');
     main.append(node('h3', '', 'Recorded cart outcomes'), table(['Metric', 'Before', 'After'], [['Period', model.period(state.compare), model.period(state.range)], ['Cart starts', amount(before.cart.starts), amount(data.cart.starts)], ['Successful handoffs', amount(before.cart.successes), amount(data.cart.successes)], ['Failures', amount(before.cart.failures), amount(data.cart.failures)], ['Uploads accepted', amount(before.totals.localUploads), amount(data.totals.localUploads)], ['AI generations', amount(before.totals.aiGenerations), amount(data.totals.aiGenerations)]]));
     main.append(node('p', 'usage-comparison-note', 'These event counts do not establish a conversion rate or prove that the change caused a difference.'));
-    const scope = node('section'); scope.append(node('h3', '', 'Comparison scope'), node('p', '', 'Cart flow only. Traffic mix is not matched. Counts may include repeated attempts.'));
+    const templateComparison = node('section', 'usage-template-comparison');
+    templateComparison.append(node('h3', '', 'Templates'), table(['Metric', 'Before', 'After'],
+      templateMetrics.map(([label, key]) => [label, amount(before.templates?.operations?.[key]), amount(data.templates?.operations?.[key])])));
+    for (const [label, report] of [['Before', before.templates], ['After', data.templates]]) {
+      const coverage = templateCoverage(report);
+      if (coverage) templateComparison.append(node('p', 'usage-muted', label + ' · ' + coverage));
+    }
+    main.append(templateComparison);
+    const scope = node('section'); scope.append(node('h3', '', 'Comparison scope'), node('p', '', 'Reports recorded cart and template activity. Counts may include repeated attempts and traffic mix can vary.'));
     const outcomes = node('section'); outcomes.append(node('h3', '', 'Other outcomes'), table(['Outcome', 'Coverage'], [['Paid orders', 'Not linked in this report'], ['Production corrections', 'Not recorded in this telemetry']])); side.append(outcomes, scope); grid.append(main, side); host.append(grid);
   }
   function render() {

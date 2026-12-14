@@ -4895,6 +4895,10 @@ body.manual-add-open {
   content: "No blanks ordered";
 }
 
+#blanks-section[data-blanks-view] #col-blanks[data-empty-message]:empty::before {
+  content: attr(data-empty-message);
+}
+
 #col-print:empty::before {
   content: "No ready-to-print orders";
 }

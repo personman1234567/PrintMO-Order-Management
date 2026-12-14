@@ -72,7 +72,7 @@ test('workload distinguishes empty, loading, failed and incomplete queues and fo
   f.sync(); assert.equal(f.count.textContent, '—');
 });
 
-test('garment-type rows merge sizes/colors and pocket tees, keep every eligible item, and sum to the header total', () => {
+test('garment types keep full quantities while garments left follows progress', () => {
   const model = require('../order-manager-web/order-board-model');
   const garment = require('../order-manager-web/order-garment-summary');
   const line = (id, title, qty, extra = {}) => ({ id, title, qty, sku: 'B102', ...extra });
@@ -93,14 +93,15 @@ test('garment-type rows merge sizes/colors and pocket tees, keep every eligible 
   const options = { isGarmentItem: item => Boolean(item.sku), garmentType: garment.garmentType };
   const data = model.productionWorkload(orders, options);
   assert.equal(data.total, 50);
+  assert.equal(data.remaining, 35);
   assert.deepEqual(data.types.map(type => [type.label, type.quantity]), [
     ['T-shirts', 15], ['Hoodies', 12], ['Polos', 8], ['Sweatshirts', 3],
     ['Long-sleeve shirts', 6], ['Hats', 2], ['Other / unclassified', 4]
   ]);
   assert.equal(data.total, model.printableTotal(orders[0], options));
   assert.equal(data.types.reduce((total, type) => total + type.quantity, 0), data.total);
-  orders[0].progress = 45;
-  assert.deepEqual(model.productionWorkload(orders, options), data);
+  orders[0].progress += 1;
+  assert.deepEqual(model.productionWorkload(orders, options), { ...data, remaining: 34 });
 });
 
 function moves(orders = [item('one')]) {

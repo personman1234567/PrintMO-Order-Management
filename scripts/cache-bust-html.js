@@ -10,8 +10,8 @@ if (!fs.existsSync(targetFile)) {
 let html = fs.readFileSync(targetFile, 'utf8');
 const version = process.env.PRINTMO_RELEASE_ID || String(Date.now());
 
-// Replace ./filename.css and ./filename.js with ./filename.css?v=1785...
-html = html.replace(/(href|src)=["']\.\/([^"']+\.(?:css|js))(?:\?v=[^"']*)?["']/g, `$1="./$2?v=${version}"`);
+// Give the release's stylesheets and scripts a fresh cache key.
+html = html.replace(/(href|src)=["']\.\/([^"']+\.(?:css|js|mjs))(?:\?v=[^"']*)?["']/g, `$1="./$2?v=${version}"`);
 const releaseMeta = `<meta name="printmo-release" content="${version}">`;
 if (/<meta\s+name=["']printmo-release["'][^>]*>/i.test(html)) {
   html = html.replace(/<meta\s+name=["']printmo-release["'][^>]*>/i, releaseMeta);

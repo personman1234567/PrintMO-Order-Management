@@ -134,6 +134,15 @@
 #storefront-setup-root .manage-footer{display:flex;align-items:center;justify-content:space-between;gap:16px;flex:0 0 auto;position:static;width:100%;margin:0;padding:10px 24px;border-top:1px solid #dbe2ec;background:#fff;min-height:64px;font-size:14px;color:#526174;z-index:0}
 #storefront-setup-root .manage-footer>span{flex:1;min-width:0;overflow-wrap:anywhere}
 #storefront-setup-root .manage-footer>button{flex:none}
+#storefront-setup-root .manage-launch-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px}
+#storefront-setup-root .manage-launch h3{margin:0}
+#storefront-setup-root .manage-launch-group{padding-block:16px;border-top:1px solid #dbe2ec;margin-top:16px}
+#storefront-setup-root .manage-launch-group ul{padding-inline-start:22px;margin:12px 0 0;overflow-wrap:anywhere}
+#storefront-setup-root .manage-launch-group li+li{margin-top:6px}
+#storefront-setup-root .manage-launch-buyer{border:0;margin:16px 0;padding:0;min-width:0}
+#storefront-setup-root .manage-launch-buyer legend{font-weight:600}
+#storefront-setup-root .manage-launch-buyer label{display:flex;align-items:center;min-height:44px;gap:10px}
+#storefront-setup-root .manage-launch-buyer input{width:18px;height:18px;min-height:0;flex:none;margin:0}
 #storefront-setup-root .manage-status{color:#334155;font-size:14px;margin:0 0 16px}
 #storefront-setup-root .manage-products-tools{display:flex;justify-content:flex-end;margin-bottom:12px}
 #storefront-setup-root .manage-shell .setup-live-product{gap:12px;padding:16px 0}

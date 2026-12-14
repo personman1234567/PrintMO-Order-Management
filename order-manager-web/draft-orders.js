@@ -5,6 +5,7 @@
     uploadRole: 'mockup', uploadPlacement: 'front', uploadItemIds: [] };
   const placements = [['front', 'Front'], ['back', 'Back'], ['left-chest', 'Left chest'],
     ['right-chest', 'Right chest'], ['left-sleeve', 'Left sleeve'], ['right-sleeve', 'Right sleeve'], ['other', 'Other']];
+  const MAX_ARTWORK_BYTES = 50 * 1024 * 1024;
   const targetDrafts = new Map(), targetSaving = new Set();
   const targetLabel = value => value ? new Intl.DateTimeFormat('en-US', {
     timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric'
@@ -286,6 +287,17 @@
     });
     return frame;
   }
+  function originalDownload(asset) {
+    const download = button('Download original', async () => {
+      const generation = state.generation;
+      download.disabled = true;
+      try { await window.api.downloadAsset(null, asset.name, asset.assetId); }
+      catch {
+        if (generation === state.generation && active()) message('Could not download the original file. Try again.', true);
+      } finally { download.disabled = false; }
+    });
+    return download;
+  }
   function focusInspector() {
     const title = $('draft-inspector-title'); title?.focus({ preventScroll: true });
     if (window.matchMedia('(max-width: 760px)').matches) title?.scrollIntoView({ block: 'start', behavior: 'instant' });
@@ -300,15 +312,15 @@
     const selected = Array.from(files || []);
     if (!selected.length) return;
     if (!discardAssignment()) return;
-    if (selected.some(file => !/\.(png|svg|jpe?g|webp)$/i.test(file.name) || file.size < 1 || file.size > 50 * 1024 * 1024)) {
-      message('Choose PNG, SVG, JPG, or WebP files up to 50 MB each. No files from this selection were added.', true); return;
+    if (selected.some(file => file.size < 1 || file.size > MAX_ARTWORK_BYTES)) {
+      message('Choose non-empty image files up to 50 MB each. No files from this selection were added.', true); return;
     }
     if (state.detail.artwork.length + state.pending.length + selected.length > 100) {
       message('A draft can hold up to 100 files. Choose fewer files or remove an existing attachment.', true); return;
     }
     state.editing = null; state.adding = true;
     if (!state.pending.length) {
-      state.uploadRole = selected.every(file => /\.svg$/i.test(file.name)) ? 'design' : 'mockup';
+      state.uploadRole = 'mockup';
       state.uploadItemIds = []; state.uploadPlacement = 'front';
     }
     selected.forEach(file => state.pending.push({ file, id: crypto.randomUUID().replace(/-/g, ''), url: URL.createObjectURL(file) }));
@@ -322,17 +334,15 @@
       if (generation !== state.generation || !active()) return;
       const files = [];
       for (const item of clipboardItems) {
-        const type = item.types.find(value => ['image/png', 'image/jpeg', 'image/webp'].includes(value));
+        const type = item.types.find(value => value.startsWith('image/'));
         if (type) {
           const blob = await item.getType(type);
-          files.push(new File([blob], `pasted-image-${state.pending.length + files.length + 1}.${type === 'image/jpeg' ? 'jpg' : type.split('/')[1]}`, { type }));
+          const extension = type === 'image/jpeg' ? 'jpg' : type.slice('image/'.length).split('+')[0];
+          files.push(new File([blob], `pasted-image-${state.pending.length + files.length + 1}.${extension}`, { type }));
         }
       }
       if (generation !== state.generation || !active()) return;
-      if (!files.length) { message('No supported image was found in the clipboard. Copy an image or use Add files.', true); return; }
-      if (state.pending.length && state.uploadRole !== 'mockup') {
-        message('Finish or cancel the pending print files before pasting a mockup.', true); return;
-      }
+      if (!files.length) { message('No image was found in the clipboard. Copy an image or use Add files.', true); return; }
       addFiles(files);
     } catch {
       if (generation === state.generation) message('Could not read the clipboard. Use Add files, or focus the artwork area and paste with your keyboard.', true);
@@ -452,7 +462,7 @@
     if (record.editable) {
       const actions = text('div', '', 'draft-intake-actions');
       const input = document.createElement('input'); input.type = 'file'; input.multiple = true;
-      input.id = 'draft-artwork-file'; input.accept = '.png,.svg,.jpg,.jpeg,.webp'; input.hidden = true;
+      input.id = 'draft-artwork-file'; input.hidden = true;
       input.addEventListener('change', () => addFiles(input.files));
       const add = button('Add files', () => input.click(), state.adding || state.pending.length ? '' : 'draft-primary'); add.id = 'draft-add-files';
       actions.append(add, button('Paste image', pasteImage), input);
@@ -517,7 +527,7 @@
     if (state.adding && record.editable) {
       inspector.append(assignmentForm(record));
     } else if (selected) {
-      inspector.append(media(selected, 'draft-selected-preview'));
+      inspector.append(media(selected, 'draft-selected-preview'), originalDownload(selected));
       if (state.editing) inspector.append(assignmentForm(record));
       else {
         inspector.append(text('p', `${selected.role === 'mockup' ? 'Mockup' : 'Print file'} · ${placementLabel(selected.placement)}`, 'draft-selected-meta'));
@@ -561,12 +571,8 @@
     placement.addEventListener('change', () => { if (editing) editing.draftPlacement = placement.value; else state.uploadPlacement = placement.value; });
     form.append(fields);
     if (!editing) {
-      const hint = text('p', '', 'draft-format-hint');
-      const updateHint = () => {
-        state.uploadRole = role.value;
-        hint.textContent = `${role.value === 'design' ? 'Print files: PNG or SVG.' : 'Mockups: PNG, JPG, or WebP.'} Up to 50 MB per file.`;
-      };
-      updateHint(); role.addEventListener('change', updateHint); form.append(hint);
+      role.addEventListener('change', () => { state.uploadRole = role.value; });
+      form.append(text('p', 'Image files up to 50 MB each.', 'draft-format-hint'));
       if (state.pending.length > 1) form.append(text('p', `This assignment will apply to all ${state.pending.length} pending files.`, 'draft-batch-hint'));
       if (!state.pending.length) form.append(text('p', 'Use Add files or Paste image to choose artwork.', 'draft-format-hint'));
     }
@@ -601,10 +607,6 @@
       if (editing) return perform(() => window.api.assignDraftArtwork(record.id, editing.assetId,
         { revision: editing.revision, placement: placement.value, lineItemIds: ids }), 'Artwork assignment saved.');
       if (!state.pending.length) { message('Choose files or paste an image before uploading.', true); $('draft-add-files').focus(); return; }
-      const extension = role.value === 'design' ? /\.(png|svg)$/i : /\.(png|jpe?g|webp)$/i;
-      if (state.pending.some(entry => !extension.test(entry.file.name))) {
-        message(role.value === 'design' ? 'Print files must be PNG or SVG. Remove unsupported pending files or choose Mockup.' : 'Mockups must be PNG, JPG, or WebP. Remove unsupported pending files or choose Print file.', true); return;
-      }
       const total = state.pending.length;
       const generation = state.generation;
       perform(async () => {
@@ -645,7 +647,6 @@
       const files = Array.from(event.clipboardData?.files || []);
       if (files.length) {
         event.preventDefault();
-        if (state.pending.length && state.uploadRole !== 'mockup') { message('Finish or cancel the pending print files before pasting a mockup.', true); return; }
         addFiles(files);
       }
     });

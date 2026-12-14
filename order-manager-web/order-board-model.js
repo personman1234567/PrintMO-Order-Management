@@ -25,6 +25,8 @@
   }
   const matchesDelivery = (order, filter = 'all') => matchesDeliveryKind(deliveryKind(order), filter);
 
+  const orderProvider = order => String(order?._provider || order?.source?.provider || 'shopify').toLowerCase();
+
   function orderKey(order) {
     const provider = String(order?._provider || order?.source?.provider || (order?._candidate ? 'shopify' : 'legacy')).toLowerCase();
     const id = order?._orderKey || order?._gid || order?.canonical?.orderKey || order?.canonical?.id;
@@ -107,8 +109,7 @@
     return printableItems(order, options).reduce((total, item) => total + quantity(item.qty), 0);
   }
 
-  // Call with the same To Print orders used by the board. Progress is deliberately
-  // ignored: these are full order quantities until an order leaves that queue.
+  // Progress is recorded by order, so only the overall remaining count can subtract it.
   function productionWorkload(orders, { garmentType = () => null, ...options } = {}) {
     const categories = [
       ['tee', 'T-shirts'], ['hoodie', 'Hoodies'], ['polo', 'Polos'],
@@ -117,16 +118,21 @@
       ['bag', 'Bags'], ['other', 'Other / unclassified']
     ];
     const totals = new Map(categories.map(([id]) => [id, 0]));
+    let remaining = 0;
     for (const order of orders || []) {
+      let printable = 0;
       for (const item of printableItems(order, options)) {
         const type = garmentType(item)?.id;
         const id = type === 'pocket-tee' ? 'tee' : totals.has(type) ? type : 'other';
-        totals.set(id, totals.get(id) + quantity(item.qty));
+        const count = quantity(item.qty);
+        printable += count;
+        totals.set(id, totals.get(id) + count);
       }
+      remaining += Math.max(0, printable - quantity(order.progress));
     }
     const types = categories.filter(([id]) => totals.get(id) > 0)
       .map(([id, label]) => Object.freeze({ id, label, quantity: totals.get(id) }));
-    return { total: types.reduce((total, type) => total + type.quantity, 0), types: Object.freeze(types) };
+    return { total: types.reduce((total, type) => total + type.quantity, 0), remaining, types: Object.freeze(types) };
   }
 
   function progress(order, total) {
@@ -218,7 +224,7 @@
     return Object.freeze({
       key, stage, stageLabel: STAGES.find(value => value.id === stage)?.label || 'Unknown stage',
       number: parts[0] || 'Order', customer: parts.slice(1).join(separator) || 'Name unavailable',
-      provider: String(order._provider || order.source?.provider || 'shopify').toLowerCase(),
+      provider: orderProvider(order),
       deliveryKind: deliveryKind(order),
       synthetic: Boolean(order._synthetic), bundle: order.bundle || '', receivedAt: order.receivedAt || null,
       quantities: quantities(order, options), materials,
@@ -228,7 +234,7 @@
       triage: options.evaluateTriage?.(order) || null,
       attention: { required: Boolean(attention?.required), reasons: (Array.isArray(attention?.reasons) ? attention.reasons : []).filter(value => typeof value === 'string' && value.trim()) },
       accounting: options.accountingForOrder?.(order.name) || null,
-      supplier: options.supplierSummaryForOrder?.(order.name) || null,
+      supplier: options.supplierSummaryForOrder?.(order.name, order) || null,
       money: { amount, currency },
       partial: commerce.lineItemsComplete === false || Boolean(order.canonical?.sync?.partial),
       stale: Boolean(order.canonical?.sync?.stale),
@@ -257,6 +263,26 @@
   }
 
   const FILTER_DEFAULTS = Object.freeze({ source: 'all', blanks: 'all', prints: 'all', payment: 'all', attention: 'all', target: 'all', priority: 'all', delivery: 'all' });
+  const SOURCE_VALUES = Object.freeze(['all', 'shopify', 'etsy']);
+  const sourceFilter = (() => {
+    let source = FILTER_DEFAULTS.source;
+    const listeners = new Set();
+    return Object.freeze({
+      get: () => source,
+      set(value) {
+        if (!SOURCE_VALUES.includes(value) || source === value) return;
+        source = value;
+        listeners.forEach(listener => listener());
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      }
+    });
+  })();
+  const matchesSource = (provider, source) => source === FILTER_DEFAULTS.source || source === provider;
+  const matchesOrderSource = (order, source = sourceFilter.get()) => matchesSource(orderProvider(order), source);
+
   const SORTS = new Set(['newest', 'oldest', 'target', 'customer', 'rush']);
   const SEARCH_MAX_LENGTH = 120;
   // Literal local matching only: no regular-expression or query-language evaluation.
@@ -264,12 +290,11 @@
     .replace(/[\x00-\x1f\x7f]/g, ' ');
   const normalized = value => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
 
-  function filteredRows(data, state) {
+  function filteredRows(rows, state) {
     const query = normalized(state.query);
     const filters = state.filters || FILTER_DEFAULTS;
-    return data.rows.filter(row => {
+    return rows.filter(row => {
       if (query && !normalized(`${row.number} ${row.customer} ${row.bundle}`).includes(query)) return false;
-      if (filters.source !== 'all' && filters.source !== row.provider) return false;
       if (!matchesDeliveryKind(row.deliveryKind, filters.delivery)) return false;
       if (filters.blanks !== 'all' && row.materials.blanks.ready !== (filters.blanks === 'ready')) return false;
       if (filters.prints !== 'all' && row.materials.prints.ready !== (filters.prints === 'ready')) return false;
@@ -286,7 +311,10 @@
   }
 
   function browse(data, state) {
-    const filtered = filteredRows(data, state);
+    const source = state.filters?.source ?? FILTER_DEFAULTS.source;
+    const allSources = source === FILTER_DEFAULTS.source;
+    const sourceRows = allSources ? data.rows : data.rows.filter(row => matchesSource(row.provider, source));
+    const filtered = filteredRows(sourceRows, state);
     const counts = Object.fromEntries([...STAGES.map(stage => stage.id), 'unknown'].map(id => [id, 0]));
     filtered.forEach(row => counts[Object.hasOwn(counts, row.stage) ? row.stage : 'unknown']++);
     const isKnown = stage => STAGES.some(item => item.id === stage);
@@ -301,7 +329,7 @@
       if (state.sort === 'customer') return a.customer.localeCompare(b.customer, 'en', { sensitivity: 'base', numeric: true }) || newest(a, b);
       return newest(a, b);
     });
-    return { rows, counts, total: data.total, matched: filtered.length, shown: rows.length };
+    return { rows, counts, total: data.total, sourceTotal: sourceRows.length, matched: filtered.length, shown: rows.length };
   }
 
   const PREFERENCE_KEY = 'printmo:order-manager:list-preferences:v1';
@@ -313,26 +341,34 @@
   function savePreferences(storage, value) {
     try { storage?.setItem(PREFERENCE_KEY, JSON.stringify({ layout: value.layout, sort: value.sort })); } catch { /* Browsing still works without storage. */ }
   }
-  function createViewState() {
+  function createViewState(sharedSource) {
     let layout = 'board', stage = 'all', query = '', sort = 'newest';
     let filters = { ...FILTER_DEFAULTS };
     return Object.freeze({
-      get: () => Object.freeze({ layout, stage, query, sort, filters: Object.freeze({ ...filters }) }),
+      get: () => Object.freeze({ layout, stage, query, sort,
+        filters: Object.freeze({ ...filters, source: sharedSource?.get() ?? filters.source }) }),
       setLayout(value) { if (value === 'board' || value === 'list') layout = value; return this.get(); },
       setStage(value) { if (value === 'all' || value === 'unknown' || STAGES.some(item => item.id === value)) stage = value; return this.get(); },
       setQuery(value) { query = normalizeSearchQuery(value); return this.get(); },
       setSort(value) { if (SORTS.has(value)) sort = value; return this.get(); },
       setFilters(value = {}) {
-        const allowed = { source: ['all', 'shopify', 'etsy'], blanks: ['all', 'ready', 'not-ready'], prints: ['all', 'ready', 'not-ready'],
+        const allowed = { source: SOURCE_VALUES, blanks: ['all', 'ready', 'not-ready'], prints: ['all', 'ready', 'not-ready'],
           attention: ['all', 'needed', 'handoff'], target: ['all', 'late', 'today', 'tomorrow', 'none'], priority: ['all', 'rush'],
           delivery: DELIVERY_FILTERS.map(option => option[0]) };
         for (const key of Object.keys(FILTER_DEFAULTS)) {
           if (key === 'payment') { if (typeof value[key] === 'string' && (value[key] === 'all' || /^[A-Z_]+$/.test(value[key]))) filters[key] = value[key]; }
-          else if (allowed[key]?.includes(value[key])) filters[key] = value[key];
+          else if (allowed[key]?.includes(value[key])) {
+            if (key === 'source' && sharedSource) sharedSource.set(value[key]);
+            else filters[key] = value[key];
+          }
         }
         return this.get();
       },
-      resetFilters() { stage = 'all'; query = ''; filters = { ...FILTER_DEFAULTS }; return this.get(); },
+      resetFilters() {
+        stage = 'all'; query = ''; filters = { ...FILTER_DEFAULTS };
+        sharedSource?.set(FILTER_DEFAULTS.source);
+        return this.get();
+      },
       visibleRows(data) { return browse(data, this.get()).rows; },
       browse(data) { return browse(data, this.get()); }
     });
@@ -376,6 +412,6 @@
   }
 
   return Object.freeze({ STAGES, MATERIAL_OPTIONS, orderKey, stageForOrder, materialState, materialForOrder, materialPatch, quantities,
-    DELIVERY_FILTERS, deliveryKind, matchesDelivery, matchesDeliveryKind,
+    DELIVERY_FILTERS, deliveryKind, matchesDelivery, matchesDeliveryKind, sourceFilter, matchesOrderSource,
     printableTotal, productionWorkload, progress, evaluateTriage, summarize, snapshot, indicators, browse, FILTER_DEFAULTS, SEARCH_MAX_LENGTH, normalizeSearchQuery, createViewState, readPreferences, savePreferences, reconcileSelection, actionEligibility });
 });

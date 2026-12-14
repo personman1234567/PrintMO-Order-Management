@@ -604,11 +604,157 @@ test('duplicate submit is blocked while an operation is in flight', async () => 
 
 const fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
 function adapterFixture() {
-  const context = vm.createContext({ document: { body: { dataset: { orderSource: 'shopify' } } }, window: {}, console, URL, URLSearchParams, crypto: require('node:crypto').webcrypto, setTimeout, clearTimeout });
+  const context = vm.createContext({ document: { body: { dataset: { orderSource: 'shopify' } } }, window: {}, console, URL, URLSearchParams, crypto: require('node:crypto').webcrypto, AbortController, setTimeout, clearTimeout });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../order-manager-web/web-shim.js'), 'utf8'), context);
   const jobs = ['1', '2'].map(id => context.candidateOrderToBoard({ id, displayName: '#Same', source: { provider: 'shopify' }, commerce: { customerName: 'Same' }, production: { stage: 'received', version: 1 } }));
   return { context, jobs };
 }
+
+
+test('print progress survives a failed later-page refresh', async () => {
+  const { context, jobs } = adapterFixture();
+  const order = jobs[1];
+  const production = { version: 1, printedCount: 0, garmentCount: 3, stage: 'print' };
+  context.applyCandidateProduction(order, production, { publish: false });
+  context.hydrateCandidateAssets = async () => {};
+  context.apiFetch = async path => {
+    if (path.includes('cursor=')) throw new Error('Second page interrupted');
+    return {
+      data: [{ id: '1', source: { provider: 'shopify' }, production }],
+      pageInfo: { nextCursor: 'later' },
+    };
+  };
+  await assert.rejects(context.loadCandidateQueue(), /Second page interrupted/);
+  context.window.api.updateProductionMetadata = async (id, { patch }) => {
+    assert.equal(id, order._gid);
+    return { production: { ...production, printedCount: patch.printed_count, version: 2 } };
+  };
+  const saved = await context.window.api.updateProgress({
+    provider: 'shopify', orderKey: order._gid, mode: 'increment', baseCount: 0, baseTotal: 3, progress: 1,
+  });
+  assert.equal(saved.production.printedCount, 1);
+  assert.equal(order.progress, 1);
+});
+
+test('print progress resends the exact write after a lost reply', async () => {
+  const { context, jobs } = adapterFixture();
+  const order = jobs[1];
+  const production = { version: 1, printedCount: 0, garmentCount: 3, stage: 'print' };
+  context.applyCandidateProduction(order, production, { publish: false });
+  const writes = [];
+  context.window.api.updateProductionMetadata = async (id, write) => {
+    writes.push(write);
+    if (writes.length === 1) throw new TypeError('Connection lost after request');
+    return { production: { ...production, printedCount: write.patch.printed_count, version: 2 } };
+  };
+  const saved = await context.window.api.updateProgress({
+    provider: 'shopify', orderKey: order._gid, mode: 'increment', baseCount: 0, baseTotal: 3, progress: 1,
+  });
+  assert.equal(saved.production.printedCount, 1);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[0], writes[1], 'an uncertain request must keep its original version, patch, and idempotency key');
+});
+
+test('queued print taps survive an uncertain save and a replacement order object', async () => {
+  const { createProgressSaveCoordinator } = require('../order-manager-web/order-detail-state.js');
+  const order = { _gid: '2', _provider: 'shopify', _candidate: true, progress: 0, totalApparel: 3, productionStage: 'print' };
+  const replacement = { ...order };
+  const originalWrite = { payload: { patch: { printed_count: 1 }, idempotencyKey: 'first-print' } };
+  let rejectFirst;
+  const sends = [];
+  const coordinator = createProgressSaveCoordinator({
+    commit: async (_current, count, stage, attempt) => {
+      sends.push({ count, attempt });
+      if (sends.length === 1) return new Promise((_resolve, reject) => { rejectFirst = reject; });
+      return { production: { printedCount: count, stage, version: sends.length, garmentCount: 3 } };
+    },
+  });
+  const save = coordinator.request(order, 1, { mode: 'increment' });
+  coordinator.request(replacement, 2, { mode: 'increment' });
+  assert.equal(order.progress, 2);
+  assert.equal(replacement.progress, 2);
+  rejectFirst(Object.assign(new Error('Save not confirmed'), { retryRequest: originalWrite }));
+  assert.equal(await save, false);
+  assert.equal(replacement.progress, 0);
+  assert.equal(coordinator.stateFor(replacement).desiredProgress, 2);
+
+  assert.equal(await coordinator.retry(replacement), true);
+  assert.deepEqual(sends.map(send => send.count), [1, 1, 2]);
+  assert.equal(sends[1].attempt.retryRequest, originalWrite);
+  assert.equal(replacement.progress, 2);
+  assert.equal(order._progressMutationPending, false);
+  assert.equal(replacement._progressMutationPending, false);
+});
+
+
+test('a custom print count queued behind +1 distinguishes our save from an external count change', async () => {
+  const { createProgressSaveCoordinator } = require('../order-manager-web/order-detail-state.js');
+  for (const externalChange of [false, true]) {
+    const { context, jobs } = adapterFixture();
+    const order = jobs[1];
+    let production = { version: 1, printedCount: 0, garmentCount: 5, stage: 'print' };
+    context.applyCandidateProduction(order, production, { publish: false });
+    let releaseIncrement;
+    const incrementPending = new Promise(resolve => { releaseIncrement = resolve; });
+    const writes = [];
+    context.window.api.updateProductionMetadata = async (_id, write) => {
+      writes.push(write.patch.printed_count);
+      if (writes.length === 1) {
+        await incrementPending;
+        if (externalChange) {
+          production = { ...production, printedCount: 2, version: 2 };
+          throw Object.assign(new Error('Version conflict'), {
+            code: 'VERSION_CONFLICT', status: 409, details: { current: production },
+          });
+        }
+      }
+      assert.equal(write.expectedVersion, production.version);
+      production = { ...production, printedCount: write.patch.printed_count, version: production.version + 1 };
+      return { production };
+    };
+    const coordinator = createProgressSaveCoordinator({
+      commit: (_order, progress, _stage, { mode, baseCount, baseTotal }) => context.window.api.updateProgress({
+        provider: 'shopify', orderKey: order._gid, progress, mode, baseCount, baseTotal,
+      }),
+    });
+    const increment = coordinator.request(order, 1, { mode: 'increment', total: 5 });
+    const custom = coordinator.request(order, 4, { mode: 'absolute', baseCount: 0, total: 5 });
+    releaseIncrement();
+    assert.equal(await increment, !externalChange);
+    assert.equal(await custom, !externalChange);
+    assert.deepEqual(writes, externalChange ? [1, 3] : [1, 4]);
+    assert.equal(order.progress, externalChange ? 3 : 4);
+    if (externalChange) assert.equal(coordinator.stateFor(order).error.code, 'PRINT_PROGRESS_CONFLICT');
+  }
+});
+
+test('reviewing an uncertain conflict lets the operator set an explicit count', async () => {
+  const { createProgressSaveCoordinator } = require('../order-manager-web/order-detail-state.js');
+  const order = { _gid: 'review', progress: 6, totalApparel: 10, productionStage: 'print' };
+  const saved = { printedCount: 8, version: 3, garmentCount: 10, stage: 'print' };
+  const writes = [];
+  const coordinator = createProgressSaveCoordinator({
+    commit: async (_order, count, _stage, attempt) => {
+      writes.push(attempt);
+      if (writes.length === 1) {
+        throw Object.assign(new Error('Review the current count'), {
+          code: 'PRINT_PROGRESS_CONFLICT',
+          requiresReview: true,
+          retryRequest: { idempotencyKey: 'unknown-write' },
+          details: { current: saved },
+        });
+      }
+      return { production: { ...saved, printedCount: count, version: 4 } };
+    },
+  });
+  assert.equal(await coordinator.request(order, 7, { mode: 'absolute', baseCount: 6 }), false);
+  assert.equal(order.progress, 8);
+  assert.equal(coordinator.stateFor(order).desiredProgress, 7);
+  assert.equal(await coordinator.request(order, 7, { mode: 'absolute', baseCount: 8, replacePending: true }), true);
+  assert.equal(writes[1].retryRequest, undefined);
+  assert.equal(writes[1].baseCount, 8);
+  assert.equal(order.progress, 7);
+});
 
 function queueRendererFixture() {
   const { context } = adapterFixture();

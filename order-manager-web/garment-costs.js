@@ -10,6 +10,7 @@
   const idFor = order => order?._gid || order?._orderKey;
   const orders = () => { try { return Array.isArray(allOrders) ? allOrders : []; } catch (_) { return []; } };
   const cartOrders = () => orders().filter(order => order._candidate && order.status === 'blanks' && !order.blanksOrdered
+    && window.OrderBoardModel?.matchesOrderSource?.(order) !== false
     && (typeof orderIsVisibleOnOperationalBoard !== 'function' || orderIsVisibleOnOperationalBoard(order)));
   const fingerprint = order => JSON.stringify((order.items || []).map(item => [item.id, item.sku, item.supplierSku, item.qty]));
   const money = minor => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(minor / 100);
