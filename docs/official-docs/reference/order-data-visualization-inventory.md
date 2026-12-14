@@ -96,7 +96,7 @@ The board uses the bounded Shopify/D1 summary mapped through `web-shim.js` into 
 - Operational recipient/customer name.
 - Manual and Designer Studio mockup carousel.
 - Front, back, and extra private design files with preview/download behavior.
-- PrintMO internal production notes.
+- PrintMO shop instructions and the shared Production artwork note.
 - Print progress as printed pieces versus total apparel.
 - Line-item quantity, title, SKU, variant title, and calculated line total; internal asset metadata stays out of the item table.
 - Customer item instructions from `_designer_item_instructions`, grouped by Designer `group_id`, visible above Design files in Production and beneath the associated item rows. Separate designs and conflicting size-specific text remain distinct; empty instructions are omitted. Shopify board cards show a presence indicator only.
@@ -370,7 +370,8 @@ These data points are not Shopify commerce even when some are stored on a Shopif
 | Printed count | Print card percentage, shared detail progress, live editor | Primary. |
 | Bundle ID | Bundle card and editors | Primary/detail. |
 | Batch/PO references | Live detail | Detail/history. |
-| Internal production notes | Shared detail and live editor | Primary/detail; never conflate with Shopify order note. |
+| Shop instructions | Shared detail and live editor | Production `internalNotes` remains separate from the Shopify order note. |
+| Artwork note | Production tab, above the checkout note | One shared `artworkNote` per Shopify order with its own editor and timestamp. Empty notes are omitted. |
 | Attention required, reasons, acknowledgment | Returned on board DTO, not shown in shared renderer | Exception. |
 | Archived at/by | Archive action; timestamp/actor not displayed | Exception/history. |
 | Updated time and actor | Live editor shows last-saved time; actor not shown | History/audit. |

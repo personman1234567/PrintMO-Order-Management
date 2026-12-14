@@ -131,6 +131,7 @@
     if (Object.prototype.hasOwnProperty.call(production, 'printsOnSavedSheet')) {
       order.printsOnSavedSheet = Boolean(production.printsOnSavedSheet);
     }
+    if (Object.hasOwn(production, 'artworkNote')) order.artworkNote = production.artworkNote;
     if (Object.prototype.hasOwnProperty.call(production, 'artworkReferences')) {
       order.artworkReferences = { ...production.artworkReferences };
     }

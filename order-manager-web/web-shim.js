@@ -2,6 +2,7 @@
 const API_BASE = "https://order-manager-proxy.printmobusiness.workers.dev";
 
 let shopifyIdTokenCache = null;
+let currentShopifyActor = '';
 let shopifyIdTokenLoad = null;
 const SHOPIFY_CONTEXT_WAIT_MS = 3000;
 const SHOPIFY_CONTEXT_POLL_MS = 50;
@@ -44,6 +45,8 @@ function shopifyIdTokenExpiry(token) {
     const normalized = payload.replace(/-/g, "+").replace(/_/g, "/");
     const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
     const claims = JSON.parse(atob(padded));
+    // Attribution only. The Worker authenticates the editor and stamps the saved note.
+    currentShopifyActor = claims.sub ? 'shopify:' + claims.sub : '';
     const expiresAt = Number(claims?.exp) * 1000;
     return Number.isFinite(expiresAt) ? expiresAt : 0;
   } catch (_) {
@@ -206,6 +209,7 @@ const candidateIdentity = order => JSON.stringify([order._provider, String(order
 function registerCandidate(order) {
   candidateOrdersByName.set(order.name, order);
   candidateOrdersByIdentity.set(candidateIdentity(order), order);
+  window.ProductionArtworkWorkspace?.syncNote?.(order);
 }
 const candidateAssetObjectUrls = new Map();
 const candidateAssetObjectUrlLoads = new Map();
@@ -465,6 +469,7 @@ function candidateOrderToBoard(order = {}, { register = true } = {}) {
     printsOrdered: Number(production.printsOrdered || 0),
     printsOnSavedSheet: Boolean(production.printsOnSavedSheet),
     artworkReferences: { ...production.artworkReferences },
+    artworkNote: production.artworkNote || null,
     displayFinancialStatus: order.commerce?.financialStatus || "",
     displayFulfillmentStatus: order.commerce?.fulfillmentStatus || "",
     source: order.source || null,
@@ -891,6 +896,7 @@ function applyCandidateProduction(order, production = {}, { publish = true } = {
   if ("printsOrdered" in production) order.printsOrdered = Number(production.printsOrdered || 0);
   if ("printsOnSavedSheet" in production) order.printsOnSavedSheet = Boolean(production.printsOnSavedSheet);
   if ("artworkReferences" in production) order.artworkReferences = { ...production.artworkReferences };
+  if ("artworkNote" in production) order.artworkNote = production.artworkNote;
   if ("blanksOrdered" in production || production.stage) order.blanksOrdered = Number(production.blanksOrdered ?? (production.stage === "blanks_ordered" ? 1 : 0));
   order.canonical.production = { ...order.canonical.production, ...production, version };
   if (publish) window.mergeOrderManagerProduction?.(order, previousStatus);
@@ -911,11 +917,13 @@ function candidateProductionMatchesPatch(production = {}, patch = {}) {
     prints_ordered: "printsOrdered",
     prints_on_saved_sheet: "printsOnSavedSheet",
     artwork_references: "artworkReferences",
+    artwork_note: "artworkNote",
   };
   return Object.entries(patch).every(([patchKey, expected]) => {
     const productionKey = fields[patchKey];
     if (!productionKey) return false;
     const actual = production[productionKey];
+    if (patchKey === 'artwork_note') return (actual?.text || '') === expected;
     if (patchKey === 'print_placements') {
       return Object.entries(expected).every(([id, value]) => value === null
         ? !Object.hasOwn(actual || {}, id) : JSON.stringify(actual?.[id]) === JSON.stringify(value));
@@ -953,7 +961,13 @@ async function performCandidateOrderUpdate(name, patch, options = {}) {
     }
   };
   checkWorkflowBaseline();
-  const checkTargetDateConflict = () => {
+  const checkFieldConflict = () => {
+    if ('artwork_note' in patch && (order.artworkNote?.text || '') !== options.noteBaseline
+        && (order.artworkNote?.text || '') !== patch.artwork_note) {
+      throw Object.assign(new Error('The artwork note changed. Compare it with your draft before saving.'), {
+        code: 'ARTWORK_NOTE_CONFLICT', currentNote: order.artworkNote, version: order._version
+      });
+    }
     if ('print_placements' in patch && options.printPlacementsBaseline) {
       for (const [id, intended] of Object.entries(patch.print_placements)) {
         const saved = order.printPlacements?.[id] || null;
@@ -973,7 +987,7 @@ async function performCandidateOrderUpdate(name, patch, options = {}) {
       });
     }
   };
-  checkTargetDateConflict();
+  checkFieldConflict();
   const send = () => window.api.updateProductionMetadata(order._gid, {
     expectedVersion: order._version,
     patch,
@@ -996,7 +1010,7 @@ async function performCandidateOrderUpdate(name, patch, options = {}) {
     applyCandidateProduction(order, current);
     const reconciled = order.canonical.production;
     if (candidateProductionMatchesPatch(reconciled, patch)) return { ok: true, production: reconciled };
-    checkTargetDateConflict();
+    checkFieldConflict();
     checkWorkflowBaseline();
     const retry = await send();
     order = candidateByName(identity);
@@ -1365,9 +1379,17 @@ window.api.markSavedSheetPrintsOrdered = async references => {
   return { results };
 };
 
+window.api.artworkNoteAuthor = actor => {
+  if (typeof actor !== 'string' || !currentShopifyActor || !actor.startsWith('shopify:')) return '';
+  return actor === currentShopifyActor ? 'You' : 'Your partner';
+};
+
+window.api.saveArtworkNote = (orderId, text, noteBaseline) =>
+  updateCandidateOrder({ provider: 'shopify', orderKey: orderId }, { artwork_note: text }, { shopifyOnly: true, noteBaseline });
+
 window.api.setArtworkReference = async (orderId, assetId, side, referenceOnly) => {
   if (!assetId || typeof referenceOnly !== 'boolean') throw new Error('Choose a design file and its production use.');
-  return updateCandidateOrder(orderId, { artwork_references: { [`${assetId}|${side || ''}`]: referenceOnly ? true : null } },
+  return updateCandidateOrder({ provider: 'shopify', orderKey: orderId }, { artwork_references: { [`${assetId}|${side || ''}`]: referenceOnly ? true : null } },
     { shopifyOnly: true });
 };
 
@@ -2001,6 +2023,13 @@ function triggerBlobDownload(blob, filename) {
   a.remove();
   URL.revokeObjectURL(url);
 }
+
+window.api.readArtworkSvg = async assetId => {
+  const url = await candidateAssetObjectUrl({ assetId });
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('Could not load artwork.');
+  return response.text();
+};
 
 window.api.downloadAsset = async (url, filename, assetId) => {
   const resolvedUrl = assetId

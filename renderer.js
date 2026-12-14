@@ -970,7 +970,7 @@ window.mergeOrderManagerProduction = (saved, previousStatus) => {
   if (document.body.dataset.orderSource !== 'shopify') return;
   const fields = ['_version', 'productionStage', 'status', 'bundle', 'notes', 'targetDate',
     'progress', 'printEligibility', 'printPlacements', 'blanksStatus', 'printsStatus', 'blanksOrdered', 'printsOrdered',
-    'printsOnSavedSheet', 'artworkReferences'];
+    'printsOnSavedSheet', 'artworkReferences', 'artworkNote'];
   const move = pendingBoardMoves.get(boardOrderIdentity(saved));
   if (move && (saved._version || 0) >= move.version) {
     move.confirmed = boardMoveSnapshot(saved);
@@ -2245,6 +2245,7 @@ function renderOrderAssets(order) {
         : `Show mockup ${idx + 1} of ${mockups.length}`);
       thumb.setAttribute('aria-pressed', idx === 0 ? 'true' : 'false');
       thumb.dataset.lineItemIds = (asset.lineItemIds || []).join('|');
+      if (asset.assetId) thumb.dataset.mockupAssetId = asset.assetId;
       thumb.dataset.exactArtworkAssignments = asset.originDraftId ? 'true' : 'false';
       thumb.dataset.artworkPlacement = asset.originDraftId ? String(asset.placement || '').replace(/-/g, ' ') : '';
       thumb.dataset.mockupScope = asset.isCatalogPreview ? 'catalog-preview' : asset.isManual ? 'order-level' : 'linked-artwork';
@@ -2768,7 +2769,38 @@ function escapeItemDetailText(value) {
   return String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
 }
 
-function consolidateLineItemsForDisplay(items = []) {
+// Only explicit line links in the current manifest can identify a garment's artwork.
+function mockupsByLineItem(assets) {
+  const byLine = new Map();
+  if (!Array.isArray(assets)) return byLine;
+  for (const asset of assets) {
+    if (asset?.role !== 'mockup' || !asset.lineItemId || !asset.assetId) continue;
+    const id = asset.lineItemId;
+    if (!byLine.has(id)) byLine.set(id, new Map());
+    if (asset.assignmentStatus === 'needs_review') {
+      byLine.set(id, null);
+      continue;
+    }
+    byLine.get(id)?.set(asset.assetId, (asset.placement || asset.side) === 'front');
+  }
+  return byLine;
+}
+
+function sharedItemMockup(links) {
+  const first = links[0];
+  if (!first?.size) return '';
+  // A grouped row must agree on all views, even when the fronts match.
+  const views = [...first];
+  for (const set of links) {
+    if (set?.size !== first.size || views.some(([id, front]) => set.get(id) !== front)) return '';
+  }
+  if (views.length === 1) return views[0][0];
+  const fronts = views.filter(([, front]) => front);
+  return fronts.length === 1 ? fronts[0][0] : '';
+}
+
+function consolidateLineItemsForDisplay(items = [], assets = []) {
+  const mockups = mockupsByLineItem(assets);
   const groups = new Map();
   const amount = value => Number(value?.amount ?? value ?? 0) || 0;
   const quantity = item => Number(item?.currentQuantity ?? item?.qty ?? item?.quantity ?? 0) || 0;
@@ -2809,6 +2841,7 @@ function consolidateLineItemsForDisplay(items = []) {
         currentQuantity: 0,
         _displayCurrentTotal: 0,
         _displayLineCount: 0,
+        _mockupLinks: [],
         _displayInstructionKey: instructionKey,
         customAttributes: [],
         _displayAttributeKeys: new Set()
@@ -2820,6 +2853,7 @@ function consolidateLineItemsForDisplay(items = []) {
     group.currentQuantity += qty;
     group._displayCurrentTotal += currentTotal;
     group._displayLineCount += 1;
+    if (qty > 0 && mockups.size) group._mockupLinks.push(mockups.get(item.id));
     (item?.customAttributes || []).forEach(attribute => {
       const attributeKey = normalizedAttributeKey(attribute);
       if (!attributeKey || hiddenAttributeKeys.has(attributeKey)) return;
@@ -2831,6 +2865,8 @@ function consolidateLineItemsForDisplay(items = []) {
   });
 
   return Array.from(groups.values(), group => {
+    group._displayMockupId = sharedItemMockup(group._mockupLinks);
+    delete group._mockupLinks;
     delete group._displayAttributeKeys;
     return group;
   });
@@ -2955,7 +2991,7 @@ function openDetail(o) {
 
   // tab badge items count
   const badgeItems = document.getElementById('tab-badge-items');
-  const displayItems = consolidateLineItemsForDisplay(o.items || []);
+  const displayItems = consolidateLineItemsForDisplay(o.items || [], o._candidate ? o.assets : []);
   if (badgeItems) badgeItems.textContent = displayItems.length;
 
   // line items with custom attributes sub-rows
@@ -2979,7 +3015,7 @@ function openDetail(o) {
       attrsHtml = `<tr><td colspan="${itemColumnCount}" class="line-item-attributes">${chips}</td></tr>`;
     }
     return `
-      <tr data-instruction-key="${escapeItemDetailText(i._displayInstructionKey)}">
+      <tr data-instruction-key="${escapeItemDetailText(i._displayInstructionKey)}"${i._displayMockupId ? ` data-item-mockup-id="${escapeItemDetailText(i._displayMockupId)}"` : ''}>
         <td style="padding:8px;">${i.qty}</td>
         <td style="padding:8px;"><strong>${escapeItemDetailText(i.title)}</strong>${skuLabel}</td>
         ${skuCell}

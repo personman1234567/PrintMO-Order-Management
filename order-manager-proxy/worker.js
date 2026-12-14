@@ -6119,6 +6119,7 @@ function defaultProductionState(actor = 'system') {
         readiness: { blanksOrdered: false, blanksReady: false, printsOrdered: false, printsReady: false },
         printsOnSavedSheet: false,
         artworkReferences: {},
+        artworkNote: null,
         printedCount: 0,
         printEligibility: {},
         printPlacements: {},
@@ -6154,6 +6155,9 @@ function normalizeProductionState(value, actor = 'system') {
             printsReady: Boolean(readiness.printsReady)
         },
         printsOnSavedSheet: Boolean(input.printsOnSavedSheet) && !readiness.printsOrdered && !readiness.printsReady,
+        artworkNote: typeof input.artworkNote?.text === 'string' && input.artworkNote.text.trim()
+            ? { text: input.artworkNote.text.slice(0, 5000), updatedAt: input.artworkNote.updatedAt || null, updatedBy: input.artworkNote.updatedBy || null }
+            : null,
         artworkReferences: Object.fromEntries(Object.entries(input.artworkReferences || {})
             .filter(([key, value]) => /^[A-Za-z0-9_-]{1,160}\|[a-z0-9_-]{0,40}$/.test(key) && value === true).slice(0, 500)),
         printedCount: Math.min(Math.max(Number(input.printedCount) || 0, 0), 1000000),
@@ -6212,6 +6216,7 @@ function productionForClient(gid, state, compareDigest, assets = [], garmentCoun
         printsOrdered: state.readiness.printsOrdered ? 1 : 0,
         printsOnSavedSheet: Boolean(state.printsOnSavedSheet),
         artworkReferences: { ...state.artworkReferences },
+        artworkNote: state.artworkNote || null,
         internalNotes: state.internalNotes,
         attention: state.attention,
         archivedAt: state.archivedAt,
@@ -6274,6 +6279,7 @@ function normalizeProductionPatch(patch) {
         prints_on_saved_sheet: 'printsOnSavedSheet',
         artworkReferences: 'artworkReferences',
         artwork_references: 'artworkReferences',
+        artwork_note: 'artworkNote',
         attention: 'attention',
         archivedAt: 'archivedAt',
         archived_at: 'archivedAt'
@@ -6285,6 +6291,9 @@ function normalizeProductionPatch(patch) {
         normalized[target] = value;
     }
     if ('printPlacements' in normalized) normalizePrintPlacements(normalized.printPlacements, true);
+    if ('artworkNote' in normalized && (typeof normalized.artworkNote !== 'string' || normalized.artworkNote.length > 5000)) {
+        throw Object.assign(new Error('Enter an artwork note of up to 5,000 characters.'), { code: 'INVALID_ARTWORK_NOTE', status: 400 });
+    }
     if ('artworkReferences' in normalized) {
         const references = normalized.artworkReferences;
         if (!references || typeof references !== 'object' || Array.isArray(references)
@@ -6393,6 +6402,10 @@ function applyProductionPatch(current, patch, actor, mutationId) {
     next.revision = current.revision + 1;
     next.lastMutationId = mutationId;
     next.updatedAt = isoNow();
+    if ('artworkNote' in patch) {
+        const text = patch.artworkNote.trim();
+        next.artworkNote = text ? { text, updatedAt: next.updatedAt, updatedBy: actor } : null;
+    }
     next.updatedBy = actor;
     return next;
 }
@@ -8570,6 +8583,9 @@ async function handleProviderProductionPatch(request, env, orderKey, allowOrigin
     let patch;
     try {
         patch = normalizeProductionPatch(body.patch);
+        if ('artworkNote' in patch) {
+            throw Object.assign(new Error('Artwork notes are only available on Shopify orders.'), { code: 'INVALID_PATCH_FIELD', status: 400 });
+        }
     } catch (error) {
         return v1Error(error, allowOrigin, reqAllowHeaders, error.status || 400);
     }

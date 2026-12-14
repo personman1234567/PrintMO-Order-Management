@@ -114,3 +114,42 @@ test('source switch during a bulk update stops subsequent writes', async () => {
   assert.equal(result.results[1].outcome, 'failed');
   assert.equal(orders[1].printsOnSavedSheet, true);
 });
+
+test('artwork handoff has its own actor and time, survives unrelated edits, and clears independently', () => {
+  const edit = backend.normalizeProductionPatch({ artwork_note: '  Use the back.\nLeft chest only for XL.  ' });
+  const saved = backend.applyProductionPatch(backend.defaultProductionState(), edit, 'shopify:123', 'new');
+  assert.equal(saved.artworkNote.text, 'Use the back.\nLeft chest only for XL.');
+  assert.equal(saved.artworkNote.updatedBy, 'shopify:123');
+  assert.equal(saved.artworkNote.updatedAt, saved.updatedAt);
+  const next = backend.applyProductionPatch(saved, { internalNotes: 'Pickup' }, 'shopify:456', 'other');
+  const view = { _version: 0 };
+  detail.mergeCanonicalProductionState(view, backend.productionForClient('order', next, 'digest'));
+  detail.mergeCanonicalProductionState(view, { version: 0, artworkNote: null });
+  assert.deepEqual(plain(view.artworkNote), plain(saved.artworkNote));
+  const cleared = backend.applyProductionPatch(next, { artworkNote: '' }, 'shopify:456', 'clear');
+  assert.equal(cleared.artworkNote, null);
+  assert.equal(cleared.internalNotes, 'Pickup');
+  for (const value of [{ text: 'spoofed', updatedBy: 'other' }, 'x'.repeat(5001), null]) {
+    assert.throws(() => backend.normalizeProductionPatch({ artwork_note: value }), { code: 'INVALID_ARTWORK_NOTE' });
+  }
+});
+
+test('a concurrent artwork note stops automatic replay but unrelated changes retry once', async () => {
+  for (const text of ['Partner changed this', 'Initial']) {
+    const item = order('one', { artworkNote: { text: 'Initial' } });
+    const { api, calls } = adapter([item], (_, __, attempt) => {
+      if (attempt === 1) throw Object.assign(new Error('conflict'), {
+        status: 409, code: 'VERSION_CONFLICT', details: { current: { version: 2, artworkNote: { text } } }
+      });
+    });
+    const save = api.saveArtworkNote('one', 'Mine', 'Initial');
+    if (text === 'Initial') {
+      await save;
+      assert.equal(calls[1].payload.expectedVersion, 2);
+    } else {
+      await assert.rejects(save, { code: 'ARTWORK_NOTE_CONFLICT' });
+      assert.equal(calls.length, 1);
+      assert.equal(item.artworkNote.text, text);
+    }
+  }
+});

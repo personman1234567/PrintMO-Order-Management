@@ -832,7 +832,7 @@
   function renderCanonicalItems(order, result) {
     const rawLineItems = canonicalLineItems(result);
     const lineItems = typeof consolidateLineItemsForDisplay === 'function'
-      ? consolidateLineItemsForDisplay(rawLineItems)
+      ? consolidateLineItemsForDisplay(rawLineItems, order.assets)
       : rawLineItems;
     const tbody = document.querySelector('#detail-items tbody');
     if (!tbody || !lineItems.length) return;
@@ -848,6 +848,7 @@
     lineItems.forEach(item => {
       const row = document.createElement('tr');
       row.dataset.instructionKey = item._displayInstructionKey || '';
+      if (item._displayMockupId) row.dataset.itemMockupId = item._displayMockupId;
       const quantity = Number(item.currentQuantity ?? item.quantity ?? 0);
       const unitPrice = item.unitPrice?.amount ?? item.unitPrice ?? 0;
       const allocatedDiscount = (item.discountAllocations || []).reduce((total, allocation) => {
@@ -3305,6 +3306,7 @@
     if (!mockupObserver) {
       mockupObserver = new MutationObserver(() => {
         syncShipmentPhotos();
+        syncItemPhotos();
         wireMockupBrowser();
         syncSelectedMockup();
       });
@@ -3342,6 +3344,37 @@
     copy.textContent = text;
     cell.appendChild(copy);
     if (receipt) cell.appendChild(receipt);
+  }
+
+  function syncItemPhotos() {
+    const rows = document.querySelectorAll('#detail-items .is-apparel-item[data-item-mockup-id]');
+    if (!rows.length) return;
+    // Reuse the gallery's resolved previews, including private SVG object URLs.
+    const sources = new Map();
+    for (const thumb of mockupThumbs()) {
+      if (thumb.dataset.mockupScope !== 'linked-artwork') continue;
+      const src = thumb.querySelector('img[src]')?.getAttribute('src');
+      if (src) sources.set(thumb.dataset.mockupAssetId, src);
+    }
+    for (const row of rows) {
+      const cell = row.cells[1];
+      const old = cell.querySelector('.detail-item-photo');
+      const src = sources.get(row.dataset.itemMockupId);
+      if (!src || row.cells[2].classList.contains('is-placeholder')) {
+        old?.remove();
+        continue;
+      }
+      if (old?.getAttribute('src') === src) continue;
+      const image = new Image();
+      image.className = 'detail-item-photo';
+      image.alt = '';
+      image.draggable = false;
+      image.loading = 'lazy';
+      image.onerror = () => { image.hidden = true; };
+      image.src = src;
+      if (old) old.replaceWith(image);
+      else cell.prepend(image);
+    }
   }
 
   function enhanceItemsTable(order) {
@@ -3410,6 +3443,7 @@
       if (cells[0]) cells[0].title = `Quantity ${cellText(cells[0]) || '0'}`;
       if (cells[4]) cells[4].title = cellText(cells[4]);
     });
+    syncItemPhotos();
   }
 
   function wireItemsTable(order) {

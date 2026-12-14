@@ -4099,7 +4099,23 @@ body[data-order-source="shopify"] #tab-items .shelf-order-disclosure { flex-wrap
 body[data-order-source="shopify"] #tab-items .shelf-order-disclosure strong { font-weight: 500; }
 body[data-order-source="shopify"] #tab-items .shelf-order-summary-copy { margin: 0 0 0 auto; color: #475569; }
 body[data-order-source="shopify"] #detail-items-section .fullscreen-btn { border-radius: 8px; font-size: .8125rem; }
+body[data-order-source="shopify"] #detail-items .detail-item-photo {
+  box-sizing: border-box;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--mobile-detail-line, #E2E8F0);
+  border-radius: 6px;
+  object-fit: contain;
+  background: white;
+}
 @media (min-width: 601px) {
+  body[data-order-source="shopify"] #detail-items .detail-item-photo { float: left; }
+  body[data-order-source="shopify"] #detail-items tbody .detail-item-row td:nth-child(2) .detail-item-photo:not([hidden]) + .detail-cell-copy {
+    display: flex;
+    align-items: center;
+    margin-inline-start: 50px;
+    min-height: 40px;
+  }
   /* The desktop base table marks cell padding important. Keep this override local. */
   body[data-order-source="shopify"] #detail-items th { padding: 10px 12px !important; }
   body[data-order-source="shopify"] #detail-items .detail-item-row td { padding: 12px !important; }
@@ -4115,6 +4131,18 @@ body[data-order-source="shopify"] #detail-items-section .fullscreen-btn { border
   body[data-order-source="shopify"] #detail-items .detail-item-row:hover td { background: #F8FAFC; }
 }
 @media (max-width: 600px) {
+  /* Share the quantity column so thumbnails never narrow the description on phones. */
+  body[data-order-source="shopify"] #detail-items.detail-table .detail-item-row .detail-item-description-cell:has(> .detail-item-photo:not([hidden])) {
+    display: contents;
+  }
+  body[data-order-source="shopify"] #detail-items .detail-item-photo + .detail-cell-copy { grid-area: description; }
+  body[data-order-source="shopify"] #detail-items .detail-item-photo {
+    grid-area: quantity;
+    place-self: start center;
+    margin-top: max(34px, 1.1rem + 12px);
+    width: 34px;
+    height: 34px;
+  }
   body[data-order-source="shopify"] #detail-items .detail-item-row { grid-template-columns: 40px minmax(0, 1fr) max-content; column-gap: 8px; padding-block: 14px; }
   body[data-order-source="shopify"] #detail-items.detail-table .detail-item-row .detail-item-qty-cell { min-width: 40px; background: #EFF6FF; border-radius: 6px; }
   body[data-order-source="shopify"] #detail-items .detail-item-variant-cell { font-size: .8125rem; }

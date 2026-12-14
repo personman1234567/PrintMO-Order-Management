@@ -141,13 +141,23 @@ The JSON metafield contains:
 - `readiness.blanksOrdered`, `readiness.blanksReady`, `readiness.printsOrdered`, and `readiness.printsReady`;
 - `printedCount`, `bundleId`, `batchRefs`, and `internalNotes`;
 - optional `printPlacements`, a bounded map of manual print-to-garment/location assignments;
-- optional `artworkReferences`, a bounded map of retained design asset/side identities;
+- optional `artworkReferences`, a bounded map of retained design asset/side identities,
+- optional `artworkNote` for the current shared Production handoff,
 - optional `targetDate` (a valid calendar date in `YYYY-MM-DD` format, or `null`);
 - attention/archive fields and actor/timestamps.
 
 Allowed stages are `received`, `to_order`, `blanks_cart`, `blanks_ordered`, `print`, and `completed`.
 
-Local artwork-use controls keep reference designs in a closed **References**
+The Production tab saves one shared artwork note per Shopify order through the
+normal revisioned production patch. `artwork_note` accepts up to 5,000 characters.
+A blank value clears the note. The Worker supplies the authenticated author and
+save time on the note itself (`text`, `updatedBy`, `updatedAt`). A later print or
+readiness update must preserve all three. Older records read as `null`. No D1
+migration is needed. Preserve this field when rolling back or normalizing v1.
+Shop instructions still use `internalNotes`. The customer's checkout note comes
+from Shopify commerce and remains read-only.
+
+Artwork-use controls keep reference designs in a closed **References**
 disclosure in Production. **Keep as reference** removes only that asset/side from
 the main production list; **Restore to production** reverses it. Downloads,
 original bytes, links, assignments and manifests remain intact. This is an

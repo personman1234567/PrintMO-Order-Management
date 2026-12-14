@@ -2885,6 +2885,11 @@ async function run() {
     const referenceKey = `${retainedOriginal.assetId}|${retainedOriginal.side || ''}`;
     const privateObjectCount = privateObjects.size;
     const originalManifest = await env.ORDER_DB.prepare('SELECT * FROM asset_manifests WHERE id = ?').bind(retainedOriginal.assetId).first();
+    const noteWrite = await patchProduction({ artwork_note: 'Only add the left chest.' }, 'artwork-note-save');
+    assert.equal(noteWrite.status, 200);
+    const note = (await noteWrite.json()).production.artworkNote;
+    assert.equal(note.text, 'Only add the left chest.');
+    assert(note.updatedBy && note.updatedAt);
     const referenceVersion = productionState.revision;
     const retained = await patchProduction({ artwork_references: { [referenceKey]: true } }, 'artwork-retain-original');
     assert.equal(retained.status, 200);
@@ -2896,7 +2901,11 @@ async function run() {
     const referenceReadback = await worker.fetch(new Request(productionUrl, { headers }), env);
     assert.equal((await referenceReadback.json()).production.artworkReferences[referenceKey], true);
     const referenceUnrelated = await patchProduction({ internal_notes: 'Keep original reference' }, 'artwork-reference-unrelated');
-    assert.equal((await referenceUnrelated.json()).production.artworkReferences[referenceKey], true);
+    const unrelatedState = (await referenceUnrelated.json()).production;
+    assert.equal(unrelatedState.artworkReferences[referenceKey], true);
+    assert.deepEqual(unrelatedState.artworkNote, note, 'Shop instructions must preserve the artwork note and its author');
+    const clearNote = await patchProduction({ artwork_note: '' }, 'artwork-note-clear');
+    assert.equal((await clearNote.json()).production.artworkNote, null);
     assert.equal((await patchProduction({ artwork_references: { 'another-order-asset|front': true } }, 'artwork-cross-order')).status, 400);
     assert.equal((await patchProduction({ artwork_references: { [referenceKey]: false } }, 'artwork-invalid-use')).status, 400);
     assert.equal((await patchProduction({ artwork_references: { [referenceKey]: null } }, 'artwork-stale-restore', referenceVersion)).status, 409);
@@ -2992,7 +3001,7 @@ async function run() {
     detailEnhancements.includes('const canonicalAssets = Array.isArray(production.assets)')
       && detailEnhancements.includes('assets: assetsByLine.get(item.id)')
       && detailEnhancements.includes("if (typeof renderOrderAssets === 'function') renderOrderAssets(order)")
-      && detailEnhancements.includes('consolidateLineItemsForDisplay(rawLineItems)')
+      && detailEnhancements.includes('consolidateLineItemsForDisplay(rawLineItems, order.assets)')
       && detailEnhancements.includes('consolidateLineItemsForDisplay(order?.items || [])'),
     'canonical detail must attach every private asset to its line, repaint Production downloads, and consolidate display rows'
   );
@@ -3688,6 +3697,18 @@ async function run() {
   assert.equal(consolidationResult[0].qty, 3, 'matching print quantities must be summed visually');
   assert.equal(consolidationResult[0]._displayCurrentTotal, 24, 'consolidated print totals must remain financially exact');
   assert.equal(consolidationResult[0].customAttributes.length, 0, 'batch identifiers must stay out of the operator-facing table');
+  const groupedMockup = assets => vm.runInNewContext(
+    sharedRenderer.slice(consolidatorStart, consolidatorEnd) + '\nconsolidateLineItemsForDisplay(input, assets)[0]._displayMockupId;',
+    { input: consolidationInput.slice(3).map((item, id) => ({ ...item, id: String(id) })), assets }
+  );
+  const front = { role: 'mockup', assetId: 'front', lineItemId: '0', placement: 'front' };
+  const sharedFront = { ...front, lineItemId: '1' };
+  const back = { ...front, assetId: 'back', placement: 'back' };
+  assert.equal(groupedMockup([back, sharedFront, front, { ...back, lineItemId: '1' }]), 'front');
+  assert.equal(groupedMockup([front]), '', 'a partially linked group cannot borrow artwork');
+  assert.equal(groupedMockup([front, sharedFront, back]), '', 'different back artwork must keep the row text-only');
+  assert.equal(groupedMockup([front, sharedFront, { ...back, assignmentStatus: 'needs_review' }]), '');
+  assert.equal(groupedMockup([front, sharedFront, { ...front, assetId: 'other' }, { ...sharedFront, assetId: 'other' }]), '');
   const instructionFixture = (id, group, size, note, quantity = 1) => ({
     id, title: 'Team tee', sku: 'TEE', variantTitle: `Black / ${size}`, qty: quantity, unitPrice: 10,
     customAttributes: [
